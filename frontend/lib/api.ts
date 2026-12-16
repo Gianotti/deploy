@@ -556,6 +556,8 @@ export interface EndpointSecurity {
   unique_user_agents: number;
   unique_user_agents_capped: boolean;
   detail_partial: boolean;
+  detail_error: string | null;
+  sample_interval: number | null;
   suspicious_ips: number;
   has_asn: boolean;
   waf_expression: string | null;

@@ -11,6 +11,7 @@ const WINDOWS = [
   { m: 15, label: "15 min" }, { m: 60, label: "1 h" }, { m: 360, label: "6 h" }, { m: 1440, label: "24 h" },
 ];
 const REFRESH_SECONDS = 60;
+const WINDOW_KEY = "endpointSecurity.minutes";
 
 const KIND_LABEL: Record<string, string> = {
   ai_crawler: "Crawler IA", search: "Buscador", script: "Script", datacenter: "Datacenter", bot: "Bot", browser: "Navegador",
@@ -308,9 +309,17 @@ function Report({ d }: { d: Data }) {
         <KeyValues title="Status más frecuentes" rows={Object.entries(d.status_codes).map(([k, v]) => [k, v])} />
         <div className="space-y-3">
           <KeyValues title="Métodos" rows={Object.entries(d.methods)} />
-          <KeyValues title="Países" rows={d.countries.slice(0, 6).map(c => [c.country, c.requests])} />
+          <div className="max-h-48 overflow-auto pr-1">
+            <KeyValues title={`Países (${n(d.countries.length)})`} rows={d.countries.map(c => [c.country, c.requests])} />
+          </div>
         </div>
       </div>
+
+      {d.detail_error && (
+        <p className="text-xs text-yellow-700 dark:text-yellow-400 bg-yellow-50 dark:bg-yellow-900/30 border border-yellow-200 dark:border-yellow-800 rounded-xl px-3 py-2">
+          Cloudflare no devolvió el detalle por IP / user agent ({d.detail_error}). Los totales, países y status de arriba son correctos.
+        </p>
+      )}
 
       <IpTable d={d} />
 
@@ -348,6 +357,9 @@ function Report({ d }: { d: Data }) {
 
       <p className="text-[11px] text-gray-400">
         Zona {d.zone} · {time(d.from)}–{time(d.to)} hora local · conteos muestreados por Cloudflare (aproximados)
+        {d.sample_interval != null && (d.sample_interval > 1
+          ? ` · Cloudflare muestreó ~1 de cada ${n(Math.round(d.sample_interval))} requests: países o IPs con muy poco tráfico pueden no aparecer`
+          : " · sin muestreo")}
         {!d.has_asn && " · plan sin datos de ASN"}.
       </p>
     </div>
@@ -357,7 +369,19 @@ function Report({ d }: { d: Data }) {
 export default function EndpointSecurity() {
   const [watched, setWatched] = useState<WatchedEndpoint[]>([]);
   const [selected, setSelected] = useState<string | null>(null);
-  const [minutes, setMinutes] = useState(60);
+  const [minutes, setMinutesState] = useState(60);
+
+  useEffect(() => {
+    try {
+      const saved = Number(localStorage.getItem(WINDOW_KEY));
+      if (WINDOWS.some(w => w.m === saved)) setMinutesState(saved);
+    } catch { /* storage bloqueado */ }
+  }, []);
+
+  function setMinutes(m: number) {
+    setMinutesState(m);
+    try { localStorage.setItem(WINDOW_KEY, String(m)); } catch { /* storage bloqueado */ }
+  }
   const [data, setData] = useState<Data | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");

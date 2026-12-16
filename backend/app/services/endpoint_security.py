@@ -11,6 +11,7 @@ autenticada de admin y nunca por /public/*.
 
 import json
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlsplit
 
@@ -118,7 +119,7 @@ def _score_ip(ip: dict, bucket_minutes: int) -> tuple[int, list[str]]:
 
 
 def analyze(z: dict, prefix: str, minutes: int, has_asn: bool) -> dict:
-    """Arma las métricas a partir de la respuesta de `_QUERY` (sin red)."""
+    """Arma las métricas a partir de las respuestas de `_CORE_QUERY` + `_DETAIL_QUERY` (sin red)."""
     total = z["total"][0]["count"] if z["total"] else 0
     _, bucket_min = bucket_for(minutes)
 
@@ -277,24 +278,40 @@ def analyze_firewall(rows: list[dict]) -> dict:
 
 # ── Consultas ────────────────────────────────────────────────────────────────
 
-_QUERY = """query($z:String!,$f:ZoneHttpRequestsAdaptiveGroupsFilter_InputObject!,
- $fi:ZoneHttpRequestsAdaptiveGroupsFilter_InputObject!,$nd:uint64!,$ni:uint64!,$nu:uint64!){
+# Los números principales van en una consulta liviana, separada del detalle por IP:
+# Cloudflare muestrea cada consulta según su costo, y si van juntas una consulta pesada
+# hace perder países/IPs de poco volumen en el total.
+_CORE_QUERY = """query($z:String!,$f:ZoneHttpRequestsAdaptiveGroupsFilter_InputObject!){
  viewer{zones(filter:{zoneTag:$z}){
   total: httpRequestsAdaptiveGroups(limit:1,filter:$f){count}
   series: httpRequestsAdaptiveGroups(limit:1500,orderBy:[%(bucket)s_ASC],filter:$f){count dimensions{%(bucket)s}}
   status: httpRequestsAdaptiveGroups(limit:100,filter:$f){count dimensions{edgeResponseStatus}}
   methods: httpRequestsAdaptiveGroups(limit:20,filter:$f){count dimensions{clientRequestHTTPMethodName}}
-  countries: httpRequestsAdaptiveGroups(limit:15,orderBy:[count_DESC],filter:$f){count dimensions{clientCountryName}}
+  countries: httpRequestsAdaptiveGroups(limit:250,orderBy:[count_DESC],filter:$f){count dimensions{clientCountryName}}
+ }}}"""
+
+_DETAIL_QUERY = """query($z:String!,$f:ZoneHttpRequestsAdaptiveGroupsFilter_InputObject!,$nd:uint64!,$ni:uint64!,$nu:uint64!){
+ viewer{zones(filter:{zoneTag:$z}){
   uas: httpRequestsAdaptiveGroups(limit:$nu,orderBy:[count_DESC],filter:$f){count dimensions{userAgent}}
   ips: httpRequestsAdaptiveGroups(limit:$ni,orderBy:[count_DESC],filter:$f){
    count dimensions{clientIP clientCountryName%(asn)s}
   }
-  ipStatus: httpRequestsAdaptiveGroups(limit:$nd,orderBy:[count_DESC],filter:$fi){count dimensions{clientIP edgeResponseStatus}}
-  ipUA: httpRequestsAdaptiveGroups(limit:$nd,orderBy:[count_DESC],filter:$fi){count dimensions{clientIP userAgent}}
-  ipMethod: httpRequestsAdaptiveGroups(limit:$nd,orderBy:[count_DESC],filter:$fi){count dimensions{clientIP clientRequestHTTPMethodName}}
-  ipPaths: httpRequestsAdaptiveGroups(limit:$nd,orderBy:[count_DESC],filter:$fi){count dimensions{clientIP clientRequestPath}}
-  ipSeries: httpRequestsAdaptiveGroups(limit:$nd,orderBy:[count_DESC],filter:$fi){count dimensions{clientIP %(bucket)s}}
+  ipStatus: httpRequestsAdaptiveGroups(limit:$nd,orderBy:[count_DESC],filter:$f){count dimensions{clientIP edgeResponseStatus}}
+  ipUA: httpRequestsAdaptiveGroups(limit:$nd,orderBy:[count_DESC],filter:$f){count dimensions{clientIP userAgent}}
+  ipMethod: httpRequestsAdaptiveGroups(limit:$nd,orderBy:[count_DESC],filter:$f){count dimensions{clientIP clientRequestHTTPMethodName}}
+  ipPaths: httpRequestsAdaptiveGroups(limit:$nd,orderBy:[count_DESC],filter:$f){count dimensions{clientIP clientRequestPath}}
+  ipSeries: httpRequestsAdaptiveGroups(limit:$nd,orderBy:[count_DESC],filter:$f){count dimensions{clientIP %(bucket)s}}
  }}}"""
+
+# Intervalo de muestreo que usó Cloudflare (1 = sin muestreo). Opcional: si falla se omite.
+_SAMPLE_QUERY = """query($z:String!,$f:ZoneHttpRequestsAdaptiveGroupsFilter_InputObject!){
+ viewer{zones(filter:{zoneTag:$z}){
+  s: httpRequestsAdaptiveGroups(limit:1,filter:$f){avg{sampleInterval}}
+ }}}"""
+
+DETAIL_KEYS = ("uas", "ips", "ipStatus", "ipUA", "ipMethod", "ipPaths", "ipSeries")
+# Si la consulta de detalle es rechazada (costo/tamaño), se reintenta con estos límites.
+FALLBACK_LIMITS = (2000, 2000, 100)   # (nd, ni, nu)
 
 _FIREWALL_QUERY = """query($z:String!,$f:ZoneFirewallEventsAdaptiveGroupsFilter_InputObject!){
  viewer{zones(filter:{zoneTag:$z}){
@@ -371,22 +388,55 @@ def get_endpoint_security(account_id: str, token: str, url: str, minutes: int) -
     f = _filter(host, like, start, end)
     bucket, _ = bucket_for(minutes)
 
-    def run(with_asn: bool) -> dict:
-        q = _QUERY % {"bucket": bucket, "asn": " clientASNDescription" if with_asn else ""}
-        return cf._graphql(token, q, {"z": zone["id"], "f": f, "fi": f, "nd": DETAIL_GROUPS, "ni": MAX_IPS, "nu": MAX_UAS})
+    def gql(query: str, variables: dict) -> dict:
+        return cf._graphql(token, query, {"z": zone["id"], "f": f, **variables})
+
+    def detail(with_asn: bool, limits: tuple[int, int, int]) -> dict:
+        q = _DETAIL_QUERY % {"bucket": bucket, "asn": " clientASNDescription" if with_asn else ""}
+        return gql(q, {"nd": limits[0], "ni": limits[1], "nu": limits[2]})
+
+    def run_detail() -> tuple[dict | None, bool, str | None]:
+        with_asn = zone["id"] not in cf._no_asn_zones
+        error = None
+        for limits in ((DETAIL_GROUPS, MAX_IPS, MAX_UAS), FALLBACK_LIMITS):
+            try:
+                d = detail(with_asn, limits)
+                if with_asn and d.get("errors") and "clientasn" in json.dumps(d["errors"]).lower():
+                    cf._no_asn_zones.add(zone["id"])
+                    with_asn = False
+                    d = detail(False, limits)
+                if not d.get("errors") and d.get("data"):
+                    return d["data"]["viewer"]["zones"][0], with_asn, None
+                error = json.dumps(d.get("errors"))[:300]
+            except Exception as e:
+                error = str(e)[:300]
+        return None, with_asn, error
+
+    def run_sample() -> float | None:
+        try:
+            d = gql(_SAMPLE_QUERY, {})
+            rows = d["data"]["viewer"]["zones"][0]["s"] if not d.get("errors") else []
+            return rows[0]["avg"]["sampleInterval"] if rows else None
+        except Exception:
+            return None
 
     try:
-        with_asn = zone["id"] not in cf._no_asn_zones
-        d = run(with_asn)
-        if with_asn and d.get("errors") and "clientasn" in json.dumps(d["errors"]).lower():
-            cf._no_asn_zones.add(zone["id"])
-            with_asn = False
-            d = run(False)
-        if d.get("errors") or not d.get("data"):
-            raise RuntimeError(f"Cloudflare GraphQL: {json.dumps(d.get('errors'))[:300]}")
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            core_f = pool.submit(gql, _CORE_QUERY % {"bucket": bucket}, {})
+            detail_f = pool.submit(run_detail)
+            sample_f = pool.submit(run_sample)
+            fw_f = pool.submit(_firewall, token, zone["id"], host, prefix, start, end)
+            d = core_f.result()
+            if d.get("errors") or not d.get("data"):
+                raise RuntimeError(f"Cloudflare GraphQL: {json.dumps(d.get('errors'))[:300]}")
+            z = dict(d["data"]["viewer"]["zones"][0])
+            dz, with_asn, detail_error = detail_f.result()
+            for k in DETAIL_KEYS:
+                z[k] = (dz or {}).get(k, [])
+            sample = sample_f.result()
+            firewall = fw_f.result()
 
-        z = d["data"]["viewer"]["zones"][0]
-        # ipStatus/ipUA/… se piden sobre todo el tráfico y se cruzan con el top de IPs en `analyze`
+        # ipStatus/ipUA/… se piden sobre todo el tráfico y se cruzan con las IPs en `analyze`
         result = analyze(z, prefix, minutes, with_asn)
         result.update({
             "zone": zone["name"],
@@ -396,7 +446,9 @@ def get_endpoint_security(account_id: str, token: str, url: str, minutes: int) -
             "window_minutes": minutes,
             "from": cf._iso(start),
             "to": cf._iso(end),
-            "firewall": _firewall(token, zone["id"], host, prefix, start, end),
+            "firewall": firewall,
+            "sample_interval": sample,
+            "detail_error": detail_error,
             "suggested_paths": _siblings(token, zone["id"], host, prefix, start, end) if result["requests"] == 0 else [],
         })
         _cache[key] = (time.time(), result)
