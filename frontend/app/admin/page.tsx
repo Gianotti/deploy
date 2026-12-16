@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import AuthGuard from "@/components/AuthGuard";
 import ClientAvatar from "@/components/ClientAvatar";
 import { IntegratorsAdmin } from "@/components/integrators";
+import EndpointSecurity from "@/components/admin/EndpointSecurity";
 import { useAuth } from "@/lib/auth";
 import {
   getCountries, createCountry, deleteCountry,
@@ -1048,6 +1049,7 @@ function suggestZone(clientName: string, zones: CloudflareZone[]): string | null
 }
 
 function CloudflareTab() {
+  const { user } = useAuth();
   const [status, setStatus] = useState<CloudflareCredentialsStatus | null>(null);
   const [form, setForm] = useState({ account_id: "", api_token: "" });
   const [zones, setZones] = useState<CloudflareZone[]>([]);
@@ -1242,6 +1244,8 @@ function CloudflareTab() {
           })}
         </div>
       </div>
+
+      {status?.configured && user?.role === "admin" && <EndpointSecurity />}
     </div>
   );
 }

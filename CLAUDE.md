@@ -20,7 +20,9 @@ Deploy Window Manager — a tool for banking marketplace teams to know which day
 ```bash
 cd backend
 
-# Run locally (requires a running Postgres)
+# Run locally (requires a running Postgres). Settings come from backend/.env
+# (core/config.py); the default DATABASE_URL points at host `db` (Docker),
+# so set DATABASE_URL=postgresql://deploy_user:deploy_pass@localhost:5432/deploy_db
 uvicorn app.main:app --reload
 
 # Run all tests
@@ -135,6 +137,8 @@ Credentials (`account_id` + `api_token`) live in `IntegrationConfig` under key `
 
 **Live analytics ("Analytics de Cloudflare" in `/executive`)**: `GET /executive/cloudflare` (auth required) calls `cloudflare_service.get_analytics()` per client with a `site_host`, independent of GA4 (covers clients whose GA4 is unavailable, e.g. embedded in another app). It returns the last 15 min (requests, bytes, visits when the plan has them, cache hit ratio by requests/bytes, breakdown by `cacheStatus`, top 25 paths with per-path 4xx/5xx, 5xx, origin latency) plus a 60-min per-minute series (requests and bytes, cached vs. origin). A second, optional query (`_fetch_extras()`, run in parallel) adds `breakdowns` (country, device, browser, OS, content type, referer, host, method, protocol, status code) and `status_series` (2xx–5xx per minute). It never breaks the core numbers: if the batch fails, each dimension is retried alone and the ones the zone's plan rejects are remembered in `_bad_dims`. The math is pure (`summarize_analytics()`, `summarize_breakdowns()`, `ecosystem_analytics()`, which also merges breakdowns and the per-minute series). It is cached 60 s, and stale data is returned on error. The frontend (`components/executive/cloudflare.tsx`) polls every minute and includes it in the CSV. `/landing/[slug]` (not the main `/landing`, where it was too much) shows the same section from the unauthenticated `GET /public/cloudflare` (`build_cloudflare_live(db, public=True)`): `public_analytics()` keeps paths but masks id-like segments (numbers, UUIDs, hashes, tokens → `:id`, see `mask_path()`) and merges the results, and raw error text is dropped. With `publicView`, the component hides setup hints and renders nothing when there is no data.
 
+**Endpoint security** (`services/endpoint_security.py`, admin-only routes `/cloudflare/watched` and `/cloudflare/endpoint-security`, UI in `components/admin/EndpointSecurity.tsx` inside the admin Cloudflare tab): per-endpoint attack metrics for a host + path prefix (e.g. `/payments/intentions/:publicId`) — per-IP rate, distinct `publicId`s (enumeration), 4xx share, firewall events, and a suggested WAF expression. Unlike the bot view it returns **all** top IPs including residential, so it must stay admin-only and never reach `/public/*`. Watched URLs persist in `IntegrationConfig` key `cloudflare_watched_endpoints`. `parse_endpoint`/`analyze`/`analyze_firewall` are pure and tested in `test_endpoint_security.py`.
+
 `services/bot_detection.py` is a pure scoring heuristic over GA4 realtime data (no IP/UA available there): each signal adds weight, total ≥4 → `likely`, ≥2 → `possible`. Cloudflare's non-search bot share is one extra signal. Below `MIN_USERS`/`CF_MIN_REQUESTS` signals are ignored as noise. GA4 users with unknown country (`(not set)`/`ZZ`) don't count as foreign traffic.
 
 GA4 results are also cached per property in `ga4_service` and stale data is returned on any error (needed to stay within quota). Keep that behavior if you touch the service.
@@ -154,7 +158,7 @@ Frontend: JWT stored in a cookie (`access_token`, 1-day expiry) via `js-cookie`.
 | Route | Description |
 |---|---|
 | `/dashboard` | Semáforo per-client: "¿puedo deployar ahora?" |
-| `/calendar` | Month grid with color-coded days + detail panel |
+| `/calendar` | Month grid with color-coded days + detail panel; PDF export is client-side (`@react-pdf/renderer`, `utils/exportCalendarPDF.tsx`) |
 | `/promotions` | List + create form (create/delete for admin + comercial) |
 | `/admin` | Tabbed admin panel: Countries, Clients, Deploy Rules, Notifications (Google Chat), GA4, Cloudflare, Repositories, Teams, Integrators |
 | `/executive` | CMO view (any logged-in role): 7-day business KPIs, per-client table, promo lift, upcoming promos. `/executive/[slug]` is the per-client detail |

@@ -9,10 +9,14 @@ from app.db.base import get_db
 from app.models.client import Client
 from app.models.integration_config import IntegrationConfig
 from app.services import cloudflare_service as cf
+from app.services import endpoint_security as es
 
 router = APIRouter(prefix="/cloudflare", tags=["cloudflare"])
 
 CF_CREDS_KEY = "cloudflare"
+WATCHED_KEY = "cloudflare_watched_endpoints"
+# Endpoint bajo ataque al momento de crear la feature; se precarga si no hay lista guardada.
+DEFAULT_WATCHED = [{"url": "https://api.secure.avenidamas.io/payments/intentioins/:publicId", "label": "Payments — intención de pago"}]
 
 
 class CloudflareCredsIn(BaseModel):
@@ -91,3 +95,73 @@ def client_traffic(client_id: int, db: Session = Depends(get_db), _=Depends(get_
     if data is None:
         raise HTTPException(404, f"Ninguna zona de Cloudflare contiene '{client.site_host}'")
     return data
+
+
+# ── Seguridad por endpoint (solo admin: incluye IPs de usuarios reales) ──────
+
+class WatchedEndpointIn(BaseModel):
+    url: str
+    label: str | None = None
+
+
+def _watched(db: Session) -> list[dict]:
+    cfg = db.query(IntegrationConfig).filter(IntegrationConfig.key == WATCHED_KEY).first()
+    items = json.loads(cfg.value) if cfg else DEFAULT_WATCHED
+    out = []
+    for it in items:
+        try:
+            host, prefix = es.parse_endpoint(it["url"])
+        except ValueError:
+            continue
+        out.append({"key": es.endpoint_key(host, prefix), "url": it["url"], "label": it.get("label"), "host": host, "path_prefix": prefix})
+    return out
+
+
+def _save_watched(db: Session, items: list[dict]) -> None:
+    value = json.dumps([{"url": i["url"], "label": i.get("label")} for i in items])
+    cfg = db.query(IntegrationConfig).filter(IntegrationConfig.key == WATCHED_KEY).first()
+    if cfg:
+        cfg.value = value
+    else:
+        db.add(IntegrationConfig(key=WATCHED_KEY, value=value))
+    db.commit()
+
+
+@router.get("/watched", dependencies=[Depends(require_admin)])
+def list_watched(db: Session = Depends(get_db)):
+    return _watched(db)
+
+
+@router.post("/watched", dependencies=[Depends(require_admin)])
+def add_watched(payload: WatchedEndpointIn, db: Session = Depends(get_db)):
+    try:
+        host, prefix = es.parse_endpoint(payload.url)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    items = _watched(db)
+    key = es.endpoint_key(host, prefix)
+    if any(i["key"] == key for i in items):
+        raise HTTPException(400, "Ese endpoint ya está en la lista")
+    items.append({"url": payload.url.strip(), "label": (payload.label or "").strip() or None})
+    _save_watched(db, items)
+    return _watched(db)
+
+
+@router.delete("/watched", dependencies=[Depends(require_admin)])
+def delete_watched(key: str, db: Session = Depends(get_db)):
+    items = [i for i in _watched(db) if i["key"] != key]
+    _save_watched(db, items)
+    return items
+
+
+@router.get("/endpoint-security", dependencies=[Depends(require_admin)])
+def endpoint_security(url: str, minutes: int = 60, db: Session = Depends(get_db)):
+    creds = get_cf_creds(db)
+    if not creds:
+        raise HTTPException(400, "No hay credenciales de Cloudflare configuradas")
+    try:
+        return es.get_endpoint_security(creds["account_id"], creds["api_token"], url, minutes)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    except Exception as e:
+        raise HTTPException(502, f"Error de Cloudflare: {str(e)[:300]}")

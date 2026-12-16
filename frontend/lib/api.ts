@@ -504,6 +504,82 @@ export async function getCloudflareTraffic(clientId: number): Promise<Cloudflare
   return (await api.get<CloudflareTraffic>(`/cloudflare/traffic/${clientId}`)).data;
 }
 
+// Endpoint security (admin only: includes real users' IPs, never on /public)
+export interface WatchedEndpoint { key: string; url: string; label: string | null; host: string; path_prefix: string }
+
+export interface EndpointIp {
+  ip: string;
+  country: string;
+  asn: string | null;
+  requests: number;
+  share: number;
+  errors_4xx: number;
+  error_share: number;
+  status: Record<string, number>;
+  methods: Record<string, number>;
+  user_agent: string | null;
+  kind: CloudflareIpKind | "browser";
+  label: string;
+  distinct_ids: number;
+  peak_rpm: number;
+  score: number;
+  reasons: string[];
+  suspicion: "none" | "possible" | "likely";
+}
+
+export interface EndpointSecurity {
+  zone: string;
+  plan: string | null;
+  host: string;
+  path_prefix: string;
+  window_minutes: number;
+  from: string;
+  to: string;
+  requests: number;
+  rpm_avg: number;
+  rpm_peak: number;
+  bucket_minutes: number;
+  unique_ips: number;
+  unique_ips_capped: boolean;
+  distinct_ids: number;
+  distinct_ids_capped: boolean;
+  status: { "2xx": number; "3xx": number; "4xx": number; "5xx": number };
+  status_codes: Record<string, number>;
+  error_4xx_share: number;
+  error_5xx_share: number;
+  methods: Record<string, number>;
+  countries: { country: string; requests: number }[];
+  series: { t: string; requests: number }[];
+  top_ips: EndpointIp[];
+  suspicious_ips: number;
+  has_asn: boolean;
+  waf_expression: string | null;
+  firewall: {
+    events: number;
+    mitigated: number;
+    by_action: Record<string, number>;
+    top_rules: { rule: string; source: string; requests: number }[];
+    top_ips: { ip: string; requests: number; actions: Record<string, number> }[];
+  } | null;
+  suggested_paths: { path: string; requests: number }[];
+}
+
+export async function getWatchedEndpoints(): Promise<WatchedEndpoint[]> {
+  return (await api.get<WatchedEndpoint[]>("/cloudflare/watched")).data;
+}
+
+export async function addWatchedEndpoint(url: string, label?: string): Promise<WatchedEndpoint[]> {
+  return (await api.post<WatchedEndpoint[]>("/cloudflare/watched", { url, label })).data;
+}
+
+export async function deleteWatchedEndpoint(key: string): Promise<WatchedEndpoint[]> {
+  return (await api.delete<WatchedEndpoint[]>("/cloudflare/watched", { params: { key } })).data;
+}
+
+export async function getEndpointSecurity(url: string, minutes: number): Promise<EndpointSecurity> {
+  return (await api.get<EndpointSecurity>("/cloudflare/endpoint-security", { params: { url, minutes } })).data;
+}
+
 // Executive (CMO view) — auth required
 export interface ExecPair { cur: number; prev: number }
 export interface ExecPairN { cur: number | null; prev: number | null }
