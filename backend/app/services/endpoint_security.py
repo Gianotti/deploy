@@ -17,8 +17,13 @@ from urllib.parse import urlsplit
 from app.services import cloudflare_service as cf
 
 WINDOWS = (15, 60, 360, 1440)       # minutos permitidos
-TOP_IPS = 25
-IP_PATH_GROUPS = 5000               # grupos (ip, path) que se piden para contar publicIds
+# Límites de grupos por consulta (el máximo de la API es 10000). Se devuelven todas las IPs
+# hasta MAX_IPS; el detalle por IP (status, UA, ids, pico) sale de grupos (ip, x) ordenados
+# por volumen, así que en IPs de muy poco tráfico puede quedar incompleto.
+MAX_IPS = 5000
+DETAIL_GROUPS = 10000
+MAX_UAS = 300
+UAS_PER_IP = 5
 _TTL = 60
 _cache: dict[tuple, tuple[float, dict]] = {}
 
@@ -140,6 +145,7 @@ def analyze(z: dict, prefix: str, minutes: int, has_asn: bool) -> dict:
             "errors_4xx": 0,
             "status": {},
             "user_agent": None,
+            "user_agents": [],
             "methods": {},
             "ids": set(),
             "peak_rpm": 0,
@@ -154,10 +160,17 @@ def analyze(z: dict, prefix: str, minutes: int, has_asn: bool) -> dict:
         if 400 <= code < 500:
             ip["errors_4xx"] += g["count"]
 
+    ua_ips: dict[str, set[str]] = {}
     for g in z["ipUA"]:   # ordenado por count DESC: el primero es el UA principal
+        ua = g["dimensions"]["userAgent"] or ""
+        ua_ips.setdefault(ua, set()).add(g["dimensions"]["clientIP"])
         ip = ips.get(g["dimensions"]["clientIP"])
-        if ip is not None and ip["user_agent"] is None:
-            ip["user_agent"] = g["dimensions"]["userAgent"] or ""
+        if ip is None:
+            continue
+        if ip["user_agent"] is None:
+            ip["user_agent"] = ua
+        if len(ip["user_agents"]) < UAS_PER_IP:
+            ip["user_agents"].append({"user_agent": ua, "requests": g["count"]})
 
     for g in z["ipMethod"]:
         ip = ips.get(g["dimensions"]["clientIP"])
@@ -193,6 +206,14 @@ def analyze(z: dict, prefix: str, minutes: int, has_asn: bool) -> dict:
         top.append(ip)
     top.sort(key=lambda e: (-e["score"], -e["requests"]))
 
+    user_agents = []
+    for g in z["uas"]:
+        ua = g["dimensions"]["userAgent"] or ""
+        hit = cf.classify(ua, None)
+        kind, label = hit if hit else ("browser", "Navegador")
+        user_agents.append({"user_agent": ua, "requests": g["count"], "ips": len(ua_ips.get(ua, ())),
+                            "share": round(g["count"] / total, 3) if total else 0.0, "kind": kind, "label": label})
+
     peak = max((p["requests"] for p in series), default=0)
     likely = [ip["ip"] for ip in top if ip["suspicion"] == "likely"]
     return {
@@ -200,10 +221,11 @@ def analyze(z: dict, prefix: str, minutes: int, has_asn: bool) -> dict:
         "rpm_avg": round(total / minutes, 1) if minutes else 0.0,
         "rpm_peak": -(-peak // bucket_min),
         "bucket_minutes": bucket_min,
-        "unique_ips": len(z["uniq"]),
-        "unique_ips_capped": len(z["uniq"]) >= UNIQ_LIMIT,
+        "unique_ips": len(z["ips"]),
+        "unique_ips_capped": len(z["ips"]) >= MAX_IPS,
         "distinct_ids": len(all_ids),
-        "distinct_ids_capped": len(z["ipPaths"]) >= IP_PATH_GROUPS,
+        "distinct_ids_capped": len(z["ipPaths"]) >= DETAIL_GROUPS,
+        "detail_partial": any(len(z[k]) >= DETAIL_GROUPS for k in ("ipStatus", "ipUA", "ipPaths", "ipSeries")),
         "status": status,
         "status_codes": dict(sorted(codes.items(), key=lambda kv: -kv[1])[:10]),
         "error_4xx_share": round(status["4xx"] / total, 3) if total else 0.0,
@@ -211,7 +233,10 @@ def analyze(z: dict, prefix: str, minutes: int, has_asn: bool) -> dict:
         "methods": {g["dimensions"]["clientRequestHTTPMethodName"]: g["count"] for g in z["methods"]},
         "countries": [{"country": g["dimensions"]["clientCountryName"] or "?", "requests": g["count"]} for g in z["countries"]],
         "series": series,
-        "top_ips": top[:TOP_IPS],
+        "top_ips": top,
+        "user_agents": user_agents,
+        "unique_user_agents": len(z["uas"]),
+        "unique_user_agents_capped": len(z["uas"]) >= MAX_UAS,
         "suspicious_ips": sum(1 for ip in top if ip["suspicion"] != "none"),
         "has_asn": has_asn,
         "waf_expression": waf_expression(prefix, likely),
@@ -252,25 +277,23 @@ def analyze_firewall(rows: list[dict]) -> dict:
 
 # ── Consultas ────────────────────────────────────────────────────────────────
 
-UNIQ_LIMIT = 10000
-
 _QUERY = """query($z:String!,$f:ZoneHttpRequestsAdaptiveGroupsFilter_InputObject!,
- $fi:ZoneHttpRequestsAdaptiveGroupsFilter_InputObject!,$np:uint64!,$nu:uint64!){
+ $fi:ZoneHttpRequestsAdaptiveGroupsFilter_InputObject!,$nd:uint64!,$ni:uint64!,$nu:uint64!){
  viewer{zones(filter:{zoneTag:$z}){
   total: httpRequestsAdaptiveGroups(limit:1,filter:$f){count}
   series: httpRequestsAdaptiveGroups(limit:1500,orderBy:[%(bucket)s_ASC],filter:$f){count dimensions{%(bucket)s}}
   status: httpRequestsAdaptiveGroups(limit:100,filter:$f){count dimensions{edgeResponseStatus}}
   methods: httpRequestsAdaptiveGroups(limit:20,filter:$f){count dimensions{clientRequestHTTPMethodName}}
   countries: httpRequestsAdaptiveGroups(limit:15,orderBy:[count_DESC],filter:$f){count dimensions{clientCountryName}}
-  uniq: httpRequestsAdaptiveGroups(limit:$nu,filter:$f){count dimensions{clientIP}}
-  ips: httpRequestsAdaptiveGroups(limit:%(top)d,orderBy:[count_DESC],filter:$f){
+  uas: httpRequestsAdaptiveGroups(limit:$nu,orderBy:[count_DESC],filter:$f){count dimensions{userAgent}}
+  ips: httpRequestsAdaptiveGroups(limit:$ni,orderBy:[count_DESC],filter:$f){
    count dimensions{clientIP clientCountryName%(asn)s}
   }
-  ipStatus: httpRequestsAdaptiveGroups(limit:2000,orderBy:[count_DESC],filter:$fi){count dimensions{clientIP edgeResponseStatus}}
-  ipUA: httpRequestsAdaptiveGroups(limit:500,orderBy:[count_DESC],filter:$fi){count dimensions{clientIP userAgent}}
-  ipMethod: httpRequestsAdaptiveGroups(limit:500,filter:$fi){count dimensions{clientIP clientRequestHTTPMethodName}}
-  ipPaths: httpRequestsAdaptiveGroups(limit:$np,orderBy:[count_DESC],filter:$fi){count dimensions{clientIP clientRequestPath}}
-  ipSeries: httpRequestsAdaptiveGroups(limit:5000,orderBy:[count_DESC],filter:$fi){count dimensions{clientIP %(bucket)s}}
+  ipStatus: httpRequestsAdaptiveGroups(limit:$nd,orderBy:[count_DESC],filter:$fi){count dimensions{clientIP edgeResponseStatus}}
+  ipUA: httpRequestsAdaptiveGroups(limit:$nd,orderBy:[count_DESC],filter:$fi){count dimensions{clientIP userAgent}}
+  ipMethod: httpRequestsAdaptiveGroups(limit:$nd,orderBy:[count_DESC],filter:$fi){count dimensions{clientIP clientRequestHTTPMethodName}}
+  ipPaths: httpRequestsAdaptiveGroups(limit:$nd,orderBy:[count_DESC],filter:$fi){count dimensions{clientIP clientRequestPath}}
+  ipSeries: httpRequestsAdaptiveGroups(limit:$nd,orderBy:[count_DESC],filter:$fi){count dimensions{clientIP %(bucket)s}}
  }}}"""
 
 _FIREWALL_QUERY = """query($z:String!,$f:ZoneFirewallEventsAdaptiveGroupsFilter_InputObject!){
@@ -349,8 +372,8 @@ def get_endpoint_security(account_id: str, token: str, url: str, minutes: int) -
     bucket, _ = bucket_for(minutes)
 
     def run(with_asn: bool) -> dict:
-        q = _QUERY % {"bucket": bucket, "top": TOP_IPS * 2, "asn": " clientASNDescription" if with_asn else ""}
-        return cf._graphql(token, q, {"z": zone["id"], "f": f, "fi": f, "np": IP_PATH_GROUPS, "nu": UNIQ_LIMIT})
+        q = _QUERY % {"bucket": bucket, "asn": " clientASNDescription" if with_asn else ""}
+        return cf._graphql(token, q, {"z": zone["id"], "f": f, "fi": f, "nd": DETAIL_GROUPS, "ni": MAX_IPS, "nu": MAX_UAS})
 
     try:
         with_asn = zone["id"] not in cf._no_asn_zones

@@ -41,7 +41,7 @@ def _zone(attacker_ids=40):
         "status": [g(80, edgeResponseStatus=404), g(44, edgeResponseStatus=200)],
         "methods": [g(124, clientRequestHTTPMethodName="GET")],
         "countries": [g(124, clientCountryName="AR")],
-        "uniq": [g(120, clientIP="6.6.6.6"), g(4, clientIP="1.1.1.1")],
+        "uas": [g(120, userAgent="python-requests/2.31"), g(4, userAgent=BROWSER)],
         "ips": [g(120, clientIP="6.6.6.6", clientCountryName="US", clientASNDescription="Telecom X"),
                 g(4, clientIP="1.1.1.1", clientCountryName="AR", clientASNDescription="Telecom X")],
         "ipStatus": [g(80, clientIP="6.6.6.6", edgeResponseStatus=404), g(40, clientIP="6.6.6.6", edgeResponseStatus=200),
@@ -96,3 +96,18 @@ def test_firewall_counts_mitigated_actions_only():
     f = analyze_firewall(rows)
     assert f["events"] == 18 and f["mitigated"] == 15
     assert f["top_ips"][0] == {"ip": "6.6.6.6", "requests": 15, "actions": {"block": 10, "managed_challenge": 5}}
+
+
+def test_all_ips_and_user_agents_are_returned():
+    z = _zone()
+    extra = [g(1, clientIP=f"10.0.0.{i}", clientCountryName="AR", clientASNDescription="Telecom X") for i in range(60)]
+    z["ips"] += extra
+    z["ipUA"] += [g(1, clientIP="10.0.0.1", userAgent=BROWSER)]
+    r = analyze(z, PREFIX, 60, has_asn=True)
+    assert len(r["top_ips"]) == 62 and r["unique_ips"] == 62   # no se corta en un top fijo
+
+    uas = {u["user_agent"]: u for u in r["user_agents"]}
+    assert uas["python-requests/2.31"]["kind"] == "script" and uas["python-requests/2.31"]["ips"] == 1
+    assert uas[BROWSER]["kind"] == "browser" and uas[BROWSER]["ips"] == 2
+    attacker = next(ip for ip in r["top_ips"] if ip["ip"] == "6.6.6.6")
+    assert attacker["user_agents"] == [{"user_agent": "python-requests/2.31", "requests": 120}]

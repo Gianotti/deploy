@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   getWatchedEndpoints, addWatchedEndpoint, deleteWatchedEndpoint, getEndpointSecurity, extractError,
   type WatchedEndpoint, type EndpointSecurity as Data, type EndpointIp,
@@ -66,7 +66,11 @@ function IpRow({ ip }: { ip: EndpointIp }) {
         </td>
         <td className="py-1.5 pr-3 font-mono text-gray-900 dark:text-white">{ip.ip}</td>
         <td className="py-1.5 pr-3 text-gray-500 dark:text-gray-400 whitespace-nowrap">{ip.country}{ip.asn ? ` · ${ip.asn}` : ""}</td>
-        <td className="py-1.5 pr-3 text-gray-600 dark:text-gray-300">{KIND_LABEL[ip.kind] ?? ip.kind}{ip.kind !== "browser" && ip.label !== KIND_LABEL[ip.kind] ? ` · ${ip.label}` : ""}</td>
+        <td className="py-1.5 pr-3 text-gray-600 dark:text-gray-300 whitespace-nowrap">{KIND_LABEL[ip.kind] ?? ip.kind}{ip.kind !== "browser" && ip.label !== KIND_LABEL[ip.kind] ? ` · ${ip.label}` : ""}</td>
+        <td className="py-1.5 pr-3 font-mono text-[11px] text-gray-500 dark:text-gray-400 max-w-[18rem] truncate" title={ip.user_agent ?? ""}>
+          {ip.user_agent === null ? "—" : ip.user_agent || "(vacío)"}
+          {ip.user_agents.length > 1 && <span className="ml-1 text-accent">+{ip.user_agents.length - 1}</span>}
+        </td>
         <td className="py-1.5 pr-3 text-right tabular-nums font-semibold text-gray-900 dark:text-white">{n(ip.requests)}</td>
         <td className="py-1.5 pr-3 text-right tabular-nums">{n(ip.peak_rpm)}</td>
         <td className="py-1.5 pr-3 text-right tabular-nums">{n(ip.distinct_ids)}</td>
@@ -74,15 +78,179 @@ function IpRow({ ip }: { ip: EndpointIp }) {
       </tr>
       {open && (
         <tr className="bg-gray-50 dark:bg-navy-700/40">
-          <td colSpan={8} className="px-3 py-2 space-y-1 text-gray-600 dark:text-gray-300">
+          <td colSpan={9} className="px-3 py-2 space-y-1 text-gray-600 dark:text-gray-300">
             {ip.reasons.length > 0 && <p><strong>Señales:</strong> {ip.reasons.join(" · ")}</p>}
             <p><strong>Status:</strong> {Object.entries(ip.status).sort((a, b) => b[1] - a[1]).map(([k, v]) => `${k}: ${n(v)}`).join(" · ") || "—"}</p>
             <p><strong>Métodos:</strong> {Object.entries(ip.methods).map(([k, v]) => `${k}: ${n(v)}`).join(" · ") || "—"}</p>
-            <p className="break-all"><strong>User agent:</strong> <span className="font-mono">{ip.user_agent || "(vacío)"}</span></p>
+            <div>
+              <strong>User agents:</strong>
+              {ip.user_agents.length === 0 ? <span> sin datos (IP de muy poco tráfico)</span> : (
+                <ul className="mt-0.5 space-y-0.5">
+                  {ip.user_agents.map(u => (
+                    <li key={u.user_agent} className="flex gap-3">
+                      <span className="tabular-nums w-14 text-right flex-shrink-0">{n(u.requests)}</span>
+                      <span className="font-mono break-all">{u.user_agent || "(vacío)"}</span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
           </td>
         </tr>
       )}
     </>
+  );
+}
+
+function csvCell(v: string | number) {
+  const t = String(v);
+  return /[;"\n]/.test(t) ? `"${t.replace(/"/g, '""')}"` : t;
+}
+
+function downloadCsv(name: string, rows: (string | number)[][]) {
+  // ; + BOM para que Excel en español lo abra bien
+  const text = "\ufeff" + rows.map(r => r.map(csvCell).join(";")).join("\n");
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([text], { type: "text/csv;charset=utf-8" }));
+  a.download = name;
+  a.click();
+  URL.revokeObjectURL(a.href);
+}
+
+const PAGE = 100;
+
+function IpTable({ d }: { d: Data }) {
+  const [q, setQ] = useState("");
+  const [risk, setRisk] = useState<"all" | "suspicious" | "likely">("all");
+  const [limit, setLimit] = useState(PAGE);
+
+  const rows = useMemo(() => {
+    const needle = q.trim().toLowerCase();
+    return d.top_ips.filter(ip => {
+      if (risk === "likely" && ip.suspicion !== "likely") return false;
+      if (risk === "suspicious" && ip.suspicion === "none") return false;
+      if (!needle) return true;
+      return [ip.ip, ip.country, ip.asn ?? "", ip.label, ...ip.user_agents.map(u => u.user_agent)]
+        .some(v => v.toLowerCase().includes(needle));
+    });
+  }, [d.top_ips, q, risk]);
+
+  useEffect(() => setLimit(PAGE), [q, risk, d]);
+
+  function exportCsv() {
+    downloadCsv(`ips-${d.host}-${d.window_minutes}min.csv`, [
+      ["ip", "riesgo", "score", "pais", "asn", "tipo", "requests", "pico_por_min", "publicIds", "pct_4xx", "user_agents", "senales"],
+      ...rows.map(ip => [
+        ip.ip, SUSPICION_LABEL[ip.suspicion], ip.score, ip.country, ip.asn ?? "", KIND_LABEL[ip.kind] ?? ip.kind,
+        ip.requests, ip.peak_rpm, ip.distinct_ids, Math.round(ip.error_share * 100),
+        ip.user_agents.map(u => u.user_agent).join(" | "), ip.reasons.join(" · "),
+      ]),
+    ]);
+  }
+
+  return (
+    <div className="space-y-2">
+      <div className="flex flex-wrap items-center gap-2">
+        <p className="text-xs font-medium text-gray-500 dark:text-gray-400 mr-auto">
+          Todas las IPs que llamaron al endpoint: {n(rows.length)}{rows.length !== d.top_ips.length && ` de ${n(d.top_ips.length)}`}
+          {d.unique_ips_capped && " (corte en el máximo de la API)"} · click para detalle
+        </p>
+        <input className="field w-56 text-xs py-1.5" placeholder="Buscar IP, país, ASN o user agent"
+          value={q} onChange={e => setQ(e.target.value)} />
+        <select className="field w-auto text-xs py-1.5" value={risk} onChange={e => setRisk(e.target.value as typeof risk)}>
+          <option value="all">Todas</option>
+          <option value="suspicious">Sospechosas + ataque</option>
+          <option value="likely">Solo probable ataque</option>
+        </select>
+        <button onClick={exportCsv} className="text-xs py-1.5 px-3 rounded-xl border border-gray-200 dark:border-navy-700 text-gray-600 dark:text-gray-300 hover:bg-gray-50 dark:hover:bg-navy-700">
+          Exportar CSV
+        </button>
+      </div>
+      <div className="overflow-auto max-h-[36rem] border border-gray-200 dark:border-navy-700 rounded-xl">
+        <table className="w-full text-xs text-gray-600 dark:text-gray-300">
+          <thead className="sticky top-0 bg-white dark:bg-navy-800 z-10">
+            <tr className="text-left text-gray-400">
+              <th className="font-medium py-1.5 px-3">Riesgo</th>
+              <th className="font-medium py-1.5 pr-3">IP</th>
+              <th className="font-medium py-1.5 pr-3">Origen</th>
+              <th className="font-medium py-1.5 pr-3">Cliente</th>
+              <th className="font-medium py-1.5 pr-3">User agent</th>
+              <th className="font-medium py-1.5 pr-3 text-right">Requests</th>
+              <th className="font-medium py-1.5 pr-3 text-right">Pico/min</th>
+              <th className="font-medium py-1.5 pr-3 text-right">publicIds</th>
+              <th className="font-medium py-1.5 pr-3 text-right">4xx</th>
+            </tr>
+          </thead>
+          <tbody>{rows.slice(0, limit).map(ip => <IpRow key={ip.ip} ip={ip} />)}</tbody>
+        </table>
+        {rows.length > limit && (
+          <div className="flex justify-center gap-2 py-2 border-t border-gray-200 dark:border-navy-700">
+            <button onClick={() => setLimit(l => l + PAGE * 5)} className="text-xs text-accent font-semibold hover:underline">
+              Mostrar {n(Math.min(PAGE * 5, rows.length - limit))} más
+            </button>
+            <span className="text-xs text-gray-400">·</span>
+            <button onClick={() => setLimit(rows.length)} className="text-xs text-accent font-semibold hover:underline">
+              Mostrar las {n(rows.length)}
+            </button>
+          </div>
+        )}
+      </div>
+      {d.detail_partial && (
+        <p className="text-[11px] text-gray-400">Hay mucho tráfico: en las IPs con muy pocas requests el detalle (status, user agent, ids) puede estar incompleto.</p>
+      )}
+    </div>
+  );
+}
+
+function UserAgentTable({ d }: { d: Data }) {
+  const [all, setAll] = useState(false);
+  if (!d.user_agents.length) return null;
+  const rows = all ? d.user_agents : d.user_agents.slice(0, 15);
+  return (
+    <div className="space-y-2">
+      <div className="flex flex-wrap items-center gap-2">
+        <p className="text-xs font-medium text-gray-500 dark:text-gray-400 mr-auto">
+          User agents: {n(d.unique_user_agents)}{d.unique_user_agents_capped && "+"} distintos
+        </p>
+        <button onClick={() => downloadCsv(`user-agents-${d.host}-${d.window_minutes}min.csv`, [
+          ["user_agent", "tipo", "requests", "pct", "ips"],
+          ...d.user_agents.map(u => [u.user_agent, u.kind === "browser" ? "Navegador" : u.label, u.requests, Math.round(u.share * 1000) / 10, u.ips]),
+        ])} className="text-xs py-1.5 px-3 rounded-xl border border-gray-200 dark:border-navy-700 text-gray-600 dark:text-gray-300 hover:bg-gray-50 dark:hover:bg-navy-700">
+          Exportar CSV
+        </button>
+      </div>
+      <div className="overflow-auto max-h-[28rem] border border-gray-200 dark:border-navy-700 rounded-xl">
+        <table className="w-full text-xs text-gray-600 dark:text-gray-300">
+          <thead className="sticky top-0 bg-white dark:bg-navy-800">
+            <tr className="text-left text-gray-400">
+              <th className="font-medium py-1.5 px-3">User agent</th>
+              <th className="font-medium py-1.5 pr-3">Tipo</th>
+              <th className="font-medium py-1.5 pr-3 text-right">Requests</th>
+              <th className="font-medium py-1.5 pr-3 text-right">%</th>
+              <th className="font-medium py-1.5 pr-3 text-right">IPs</th>
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map(u => (
+              <tr key={u.user_agent} className="border-t border-gray-200 dark:border-navy-700">
+                <td className="py-1.5 px-3 font-mono text-[11px] break-all">{u.user_agent || "(vacío)"}</td>
+                <td className={`py-1.5 pr-3 whitespace-nowrap ${u.kind === "browser" ? "" : "text-red-500"}`}>
+                  {u.kind === "browser" ? "Navegador" : u.label}
+                </td>
+                <td className="py-1.5 pr-3 text-right tabular-nums font-semibold text-gray-900 dark:text-white">{n(u.requests)}</td>
+                <td className="py-1.5 pr-3 text-right tabular-nums">{pct(u.share)}</td>
+                <td className="py-1.5 pr-3 text-right tabular-nums">{n(u.ips)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      {d.user_agents.length > 15 && (
+        <button onClick={() => setAll(a => !a)} className="text-xs text-accent font-semibold hover:underline">
+          {all ? "Mostrar menos" : `Mostrar los ${n(d.user_agents.length)}`}
+        </button>
+      )}
+    </div>
   );
 }
 
@@ -114,7 +282,7 @@ function Report({ d }: { d: Data }) {
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
         <Stat label="Requests" value={n(d.requests)} hint={`${n(d.rpm_avg)}/min prom · pico ${n(d.rpm_peak)}/min`} />
         <Stat label="IPs únicas" value={`${n(d.unique_ips)}${d.unique_ips_capped ? "+" : ""}`}
-          hint={`${n(d.suspicious_ips)} sospechosas en el top`} alert={d.suspicious_ips > 0} />
+          hint={`${n(d.suspicious_ips)} sospechosas`} alert={d.suspicious_ips > 0} />
         <Stat label="publicIds distintos" value={`${n(d.distinct_ids)}${d.distinct_ids_capped ? "+" : ""}`}
           hint="consultados en la ventana" />
         <Stat label="Errores 4xx" value={pct(d.error_4xx_share)} hint={`5xx: ${pct(d.error_5xx_share)}`} alert={d.error_4xx_share >= 0.3} />
@@ -144,26 +312,9 @@ function Report({ d }: { d: Data }) {
         </div>
       </div>
 
-      <div>
-        <p className="text-xs font-medium text-gray-500 dark:text-gray-400 mb-1.5">IPs con más tráfico al endpoint (click para detalle)</p>
-        <div className="overflow-x-auto">
-          <table className="w-full text-xs text-gray-600 dark:text-gray-300">
-            <thead>
-              <tr className="text-left text-gray-400">
-                <th className="font-medium pb-1 pr-3">Riesgo</th>
-                <th className="font-medium pb-1 pr-3">IP</th>
-                <th className="font-medium pb-1 pr-3">Origen</th>
-                <th className="font-medium pb-1 pr-3">Cliente</th>
-                <th className="font-medium pb-1 pr-3 text-right">Requests</th>
-                <th className="font-medium pb-1 pr-3 text-right">Pico/min</th>
-                <th className="font-medium pb-1 pr-3 text-right">publicIds</th>
-                <th className="font-medium pb-1 text-right">4xx</th>
-              </tr>
-            </thead>
-            <tbody>{d.top_ips.map(ip => <IpRow key={ip.ip} ip={ip} />)}</tbody>
-          </table>
-        </div>
-      </div>
+      <IpTable d={d} />
+
+      <UserAgentTable d={d} />
 
       {d.waf_expression && (
         <div className="rounded-xl border border-red-200 dark:border-red-800 bg-red-50 dark:bg-red-900/20 p-3 space-y-2">

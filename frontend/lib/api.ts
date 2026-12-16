@@ -518,6 +518,7 @@ export interface EndpointIp {
   status: Record<string, number>;
   methods: Record<string, number>;
   user_agent: string | null;
+  user_agents: { user_agent: string; requests: number }[];
   kind: CloudflareIpKind | "browser";
   label: string;
   distinct_ids: number;
@@ -551,6 +552,10 @@ export interface EndpointSecurity {
   countries: { country: string; requests: number }[];
   series: { t: string; requests: number }[];
   top_ips: EndpointIp[];
+  user_agents: { user_agent: string; requests: number; ips: number; share: number; kind: CloudflareIpKind | "browser"; label: string }[];
+  unique_user_agents: number;
+  unique_user_agents_capped: boolean;
+  detail_partial: boolean;
   suspicious_ips: number;
   has_asn: boolean;
   waf_expression: string | null;
