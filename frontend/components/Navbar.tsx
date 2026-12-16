@@ -13,7 +13,7 @@ const ALL_LINKS = [
   { href: "/admin",      label: "⚙️ Admin",         roles: ["admin", "reader"] },
 ] as const;
 
-export default function Navbar() {
+export default function Navbar({ wide = false }: { wide?: boolean }) {
   const pathname = usePathname();
   const { user, logout } = useAuth();
   const { theme, toggle } = useTheme();
@@ -21,7 +21,7 @@ export default function Navbar() {
 
   return (
     <nav className="bg-white dark:bg-navy-800 border-b border-gray-200 dark:border-navy-700 sticky top-0 z-40">
-      <div className="max-w-6xl mx-auto px-4 flex items-center justify-between h-16">
+      <div className={`${wide ? "max-w-screen-2xl sm:px-6" : "max-w-6xl"} mx-auto px-4 flex items-center justify-between h-16`}>
         <div className="flex items-center gap-6">
           <span className="font-bold text-gray-900 dark:text-white text-lg">🚀 Deploy</span>
           <div className="hidden sm:flex gap-1">

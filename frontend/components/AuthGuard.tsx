@@ -9,9 +9,11 @@ import Navbar from "./Navbar";
 interface Props {
   children: React.ReactNode;
   allowedRoles?: UserRole[];
+  /** Usa más ancho de pantalla (tablas densas como el admin). */
+  wide?: boolean;
 }
 
-export default function AuthGuard({ children, allowedRoles }: Props) {
+export default function AuthGuard({ children, allowedRoles, wide = false }: Props) {
   const { user, loading } = useAuth();
   const router = useRouter();
 
@@ -33,8 +35,8 @@ export default function AuthGuard({ children, allowedRoles }: Props) {
 
   return (
     <div className="min-h-screen bg-gray-50 dark:bg-navy-900">
-      <Navbar />
-      <main className="max-w-6xl mx-auto px-4 py-8">{children}</main>
+      <Navbar wide={wide} />
+      <main className={`${wide ? "max-w-screen-2xl sm:px-6" : "max-w-6xl"} mx-auto px-4 py-8`}>{children}</main>
     </div>
   );
 }

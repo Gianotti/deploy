@@ -65,10 +65,10 @@ function IpRow({ ip }: { ip: EndpointIp }) {
             {SUSPICION_LABEL[ip.suspicion]}
           </span>
         </td>
-        <td className="py-1.5 pr-3 font-mono text-gray-900 dark:text-white">{ip.ip}</td>
+        <td className="py-1.5 pr-3 font-mono text-gray-900 dark:text-white whitespace-nowrap">{ip.ip}</td>
         <td className="py-1.5 pr-3 text-gray-500 dark:text-gray-400 whitespace-nowrap">{ip.country}{ip.asn ? ` · ${ip.asn}` : ""}</td>
         <td className="py-1.5 pr-3 text-gray-600 dark:text-gray-300 whitespace-nowrap">{KIND_LABEL[ip.kind] ?? ip.kind}{ip.kind !== "browser" && ip.label !== KIND_LABEL[ip.kind] ? ` · ${ip.label}` : ""}</td>
-        <td className="py-1.5 pr-3 font-mono text-[11px] text-gray-500 dark:text-gray-400 max-w-[18rem] truncate" title={ip.user_agent ?? ""}>
+        <td className="py-1.5 pr-3 font-mono text-[11px] text-gray-500 dark:text-gray-400 max-w-[18rem] lg:max-w-[28rem] 2xl:max-w-[40rem] truncate" title={ip.user_agent ?? ""}>
           {ip.user_agent === null ? "—" : ip.user_agent || "(vacío)"}
           {ip.user_agents.length > 1 && <span className="ml-1 text-accent">+{ip.user_agents.length - 1}</span>}
         </td>

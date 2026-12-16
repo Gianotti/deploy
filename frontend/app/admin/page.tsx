@@ -1682,7 +1682,7 @@ export default function AdminPage() {
   const [tab, setTab] = useState<Tab>("countries");
 
   return (
-    <AuthGuard allowedRoles={["admin", "reader"]}>
+    <AuthGuard allowedRoles={["admin", "reader"]} wide>
       <div className="space-y-6">
         <div>
           <h1 className="text-2xl font-bold text-gray-900 dark:text-white mb-1">Administración</h1>
