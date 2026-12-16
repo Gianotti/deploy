@@ -14,7 +14,7 @@ const REFRESH_SECONDS = 60;
 const WINDOW_KEY = "endpointSecurity.minutes";
 
 const KIND_LABEL: Record<string, string> = {
-  ai_crawler: "Crawler IA", search: "Buscador", script: "Script", datacenter: "Datacenter", bot: "Bot", browser: "Navegador",
+  ai_crawler: "Crawler IA", search: "Buscador", preview: "Vista previa", script: "Script", datacenter: "Datacenter", bot: "Bot", browser: "Navegador",
 };
 
 const SUSPICION_STYLE: Record<EndpointIp["suspicion"], string> = {
@@ -280,6 +280,19 @@ function Report({ d }: { d: Data }) {
 
   return (
     <div className="space-y-5">
+      {d.likely_wrong_path && (
+        <div className="text-sm bg-yellow-50 dark:bg-yellow-900/30 border border-yellow-200 dark:border-yellow-800 rounded-xl px-4 py-3 space-y-2">
+          <p className="text-yellow-800 dark:text-yellow-300">
+            <strong>¿El path es el correcto?</strong> Casi todas las requests a{" "}
+            <span className="font-mono">{d.path_prefix}</span> devuelven 404: parece una ruta que el API no tiene (por ejemplo, un typo).
+            El tráfico real puede estar en otro path.
+          </p>
+          {d.suggested_paths.length > 0 && (
+            <KeyValues title="Paths con tráfico en ese host" rows={d.suggested_paths.map(p => [p.path, p.requests])} />
+          )}
+        </div>
+      )}
+
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
         <Stat label="Requests" value={n(d.requests)} hint={`${n(d.rpm_avg)}/min prom · pico ${n(d.rpm_peak)}/min`} />
         <Stat label="IPs únicas" value={`${n(d.unique_ips)}${d.unique_ips_capped ? "+" : ""}`}

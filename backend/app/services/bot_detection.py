@@ -39,12 +39,15 @@ def _known_country(country_id: str | None) -> bool:
     return bool(country_id) and country_id.upper() not in ("(NOT SET)", "ZZ")
 
 
+BENIGN_KINDS = ("search", "preview")
+
+
 def _cloudflare_signal(cf: dict | None) -> tuple[int, list[str]]:
-    # Search engines (Googlebot, Bingbot) are expected and harmless: not counted.
+    # Search engines (Googlebot, Bingbot) and link previews (WhatsApp, Slack…) are expected and harmless: not counted.
     if not cf or cf.get("requests", 0) < CF_MIN_REQUESTS:
         return 0, []
-    noisy = [ip for ip in cf.get("top_ips", []) if ip["kind"] != "search"]
-    search = sum(ip["requests"] for ip in cf.get("top_ips", []) if ip["kind"] == "search")
+    noisy = [ip for ip in cf.get("top_ips", []) if ip["kind"] not in BENIGN_KINDS]
+    search = sum(ip["requests"] for ip in cf.get("top_ips", []) if ip["kind"] in BENIGN_KINDS)
     share = max(cf.get("bot_requests", 0) - search, 0) / cf["requests"]
     if share < 0.15 or not noisy:
         return 0, []

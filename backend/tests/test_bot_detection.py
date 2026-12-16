@@ -129,3 +129,9 @@ def test_unknown_country_is_not_counted_as_foreign():
 def test_foreign_reason_names_the_countries():
     r = assess_bot_suspicion(datacenter_bot_traffic(), "ARG")
     assert any("fuera del país (US" in reason for reason in r["reasons"])
+
+
+def test_link_previews_do_not_count_as_suspicious():
+    cf = {"requests": 1000, "bot_requests": 600,
+          "top_ips": [{"ip": "1.1.1.1", "kind": "preview", "label": "WhatsApp (vista previa)", "requests": 600}]}
+    assert assess_bot_suspicion(None, "AR", cf)["level"] == "none"

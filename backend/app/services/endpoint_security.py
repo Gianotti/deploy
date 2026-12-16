@@ -112,7 +112,7 @@ def _score_ip(ip: dict, bucket_minutes: int) -> tuple[int, list[str]]:
     elif ip["kind"] == "datacenter":
         score += 1
         reasons.append(ip["label"])
-    elif ip["kind"] in ("ai_crawler", "search"):
+    elif ip["kind"] == "ai_crawler" or ip["kind"] == "search":
         score += 1
         reasons.append(ip["label"])
     return score, reasons
@@ -231,6 +231,7 @@ def analyze(z: dict, prefix: str, minutes: int, has_asn: bool) -> dict:
         "status_codes": dict(sorted(codes.items(), key=lambda kv: -kv[1])[:10]),
         "error_4xx_share": round(status["4xx"] / total, 3) if total else 0.0,
         "error_5xx_share": round(status["5xx"] / total, 3) if total else 0.0,
+        "likely_wrong_path": likely_wrong_path(codes, total),
         "methods": {g["dimensions"]["clientRequestHTTPMethodName"]: g["count"] for g in z["methods"]},
         "countries": [{"country": g["dimensions"]["clientCountryName"] or "?", "requests": g["count"]} for g in z["countries"]],
         "series": series,
@@ -242,6 +243,14 @@ def analyze(z: dict, prefix: str, minutes: int, has_asn: bool) -> dict:
         "has_asn": has_asn,
         "waf_expression": waf_expression(prefix, likely),
     }
+
+
+WRONG_PATH_404_SHARE = 0.9
+
+
+def likely_wrong_path(codes: dict[int, int], total: int) -> bool:
+    """Casi todo 404: el prefijo probablemente no es una ruta real del API (ej. un typo)."""
+    return total > 0 and codes.get(404, 0) / total >= WRONG_PATH_404_SHARE
 
 
 def waf_expression(prefix: str, ips: list[str]) -> str | None:
@@ -449,7 +458,8 @@ def get_endpoint_security(account_id: str, token: str, url: str, minutes: int) -
             "firewall": firewall,
             "sample_interval": sample,
             "detail_error": detail_error,
-            "suggested_paths": _siblings(token, zone["id"], host, prefix, start, end) if result["requests"] == 0 else [],
+            "suggested_paths": _siblings(token, zone["id"], host, prefix, start, end)
+            if result["requests"] == 0 or result["likely_wrong_path"] else [],
         })
         _cache[key] = (time.time(), result)
         return result

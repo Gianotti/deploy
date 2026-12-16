@@ -219,7 +219,7 @@ export interface CloudflarePublicSummary {
   firewall?: CloudflareFirewall | null;
 }
 
-export type CloudflareIpKind = "ai_crawler" | "search" | "script" | "datacenter" | "bot";
+export type CloudflareIpKind = "ai_crawler" | "search" | "preview" | "script" | "datacenter" | "bot";
 
 export interface CloudflareIp {
   ip: string;
@@ -548,6 +548,7 @@ export interface EndpointSecurity {
   status_codes: Record<string, number>;
   error_4xx_share: number;
   error_5xx_share: number;
+  likely_wrong_path: boolean;
   methods: Record<string, number>;
   countries: { country: string; requests: number }[];
   series: { t: string; requests: number }[];

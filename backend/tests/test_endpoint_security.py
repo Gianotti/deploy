@@ -2,7 +2,8 @@
 
 import pytest
 
-from app.services.endpoint_security import analyze, analyze_firewall, parse_endpoint, public_id, waf_expression
+from app.services.cloudflare_service import classify
+from app.services.endpoint_security import analyze, analyze_firewall, likely_wrong_path, parse_endpoint, public_id, waf_expression
 
 PREFIX = "/payments/intentions/"
 BROWSER = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15"
@@ -111,3 +112,19 @@ def test_all_ips_and_user_agents_are_returned():
     assert uas[BROWSER]["kind"] == "browser" and uas[BROWSER]["ips"] == 2
     attacker = next(ip for ip in r["top_ips"] if ip["ip"] == "6.6.6.6")
     assert attacker["user_agents"] == [{"user_agent": "python-requests/2.31", "requests": 120}]
+
+
+def test_mostly_404_means_likely_wrong_path():
+    assert likely_wrong_path({404: 9}, 9)
+    assert not likely_wrong_path({404: 80, 200: 44}, 124)
+    assert not likely_wrong_path({}, 0)
+    assert analyze(_zone(), PREFIX, 60, has_asn=True)["likely_wrong_path"] is False
+
+
+def test_link_previews_are_not_browsers_nor_suspicious():
+    assert classify("WhatsApp/2.2644.101 W", None) == ("preview", "WhatsApp (vista previa)")
+    assert classify("TelegramBot (like TwitterBot)", None)[0] == "preview"
+    z = _zone()
+    z["ipUA"] = [g(4, clientIP="1.1.1.1", userAgent="WhatsApp/2.23.20.0")] + z["ipUA"][:1]
+    user = {ip["ip"]: ip for ip in analyze(z, PREFIX, 15, has_asn=True)["top_ips"]}["1.1.1.1"]
+    assert user["kind"] == "preview" and user["suspicion"] == "none"

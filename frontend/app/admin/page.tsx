@@ -1027,7 +1027,7 @@ function GA4Tab() {
 // ─── Cloudflare ──────────────────────────────────────────────────────────────
 
 const CF_KIND_LABEL: Record<string, string> = {
-  ai_crawler: "Crawler IA", search: "Buscador", script: "Script", datacenter: "Datacenter", bot: "Bot",
+  ai_crawler: "Crawler IA", search: "Buscador", preview: "Vista previa", script: "Script", datacenter: "Datacenter", bot: "Bot",
 };
 
 function slug(s: string) {
