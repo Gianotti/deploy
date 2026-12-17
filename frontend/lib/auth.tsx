@@ -2,13 +2,14 @@
 
 import { createContext, useContext, useEffect, useState } from "react";
 import Cookies from "js-cookie";
-import { getMe, login as apiLogin, logout as apiLogout } from "./api";
+import { getMe, login as apiLogin, loginWithGoogle as apiLoginWithGoogle, logout as apiLogout } from "./api";
 import type { User } from "@/types";
 
 interface AuthCtx {
   user: User | null;
   loading: boolean;
   login: (email: string, password: string) => Promise<void>;
+  loginWithGoogle: (credential: string) => Promise<void>;
   logout: () => void;
 }
 
@@ -16,6 +17,7 @@ const AuthContext = createContext<AuthCtx>({
   user: null,
   loading: true,
   login: async () => {},
+  loginWithGoogle: async () => {},
   logout: () => {},
 });
 
@@ -34,12 +36,17 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setUser(await getMe());
   }
 
+  async function loginWithGoogle(credential: string) {
+    await apiLoginWithGoogle(credential);
+    setUser(await getMe());
+  }
+
   function logout() {
     apiLogout();
     setUser(null);
   }
 
-  return <AuthContext.Provider value={{ user, loading, login, logout }}>{children}</AuthContext.Provider>;
+  return <AuthContext.Provider value={{ user, loading, login, loginWithGoogle, logout }}>{children}</AuthContext.Provider>;
 }
 
 export function useAuth() {

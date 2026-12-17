@@ -30,6 +30,10 @@ services:
       ADMIN_PASSWORD: ${ADMIN_PASSWORD}
       COMERCIAL_EMAIL: ${COMERCIAL_EMAIL}
       COMERCIAL_PASSWORD: ${COMERCIAL_PASSWORD}
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+      GOOGLE_ALLOWED_DOMAINS: ${GOOGLE_ALLOWED_DOMAINS:-avenida.com}
+      GOOGLE_ADMIN_EMAILS: ${GOOGLE_ADMIN_EMAILS:-}
+      GOOGLE_DEFAULT_ROLE: ${GOOGLE_DEFAULT_ROLE:-reader}
     ports:
       # Solo localhost: desde afuera se entra por el dominio (Cloudflare Tunnel → NPM → frontend).
       - "${BIND_ADDR:-127.0.0.1}:${BACKEND_PORT:-8040}:8000"

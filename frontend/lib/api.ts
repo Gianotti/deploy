@@ -36,7 +36,8 @@ api.interceptors.response.use(
   (err) => {
     if (err.response?.status === 401) {
       Cookies.remove("access_token");
-      window.location.href = "/login";
+      // En /login un 401 es "credenciales/cuenta rechazada": recargar borraría el mensaje de error.
+      if (window.location.pathname !== "/login") window.location.href = "/login";
     }
     return Promise.reject(err);
   }
@@ -46,6 +47,15 @@ api.interceptors.response.use(
 export async function login(email: string, password: string): Promise<void> {
   const res = await api.post<{ access_token: string }>("/auth/login", { email, password });
   Cookies.set("access_token", res.data.access_token, { expires: 1 });
+}
+
+export async function loginWithGoogle(credential: string): Promise<void> {
+  const res = await api.post<{ access_token: string }>("/auth/google", { credential });
+  Cookies.set("access_token", res.data.access_token, { expires: 1 });
+}
+
+export async function getGoogleConfig(): Promise<{ client_id: string | null; domains: string[] }> {
+  return (await api.get("/auth/google/config")).data;
 }
 
 export function logout() {

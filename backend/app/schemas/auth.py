@@ -24,6 +24,15 @@ class Token(BaseModel):
     token_type: str = "bearer"
 
 
+class GoogleLoginRequest(BaseModel):
+    credential: str
+
+
+class GoogleConfig(BaseModel):
+    client_id: str | None
+    domains: list[str]
+
+
 class LoginRequest(BaseModel):
     email: str
     password: str

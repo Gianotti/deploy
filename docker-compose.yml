@@ -29,6 +29,10 @@ services:
       ADMIN_PASSWORD: admin123
       COMERCIAL_EMAIL: comercial@deploy.com
       COMERCIAL_PASSWORD: comercial123
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+      GOOGLE_ALLOWED_DOMAINS: ${GOOGLE_ALLOWED_DOMAINS:-avenida.com}
+      GOOGLE_ADMIN_EMAILS: ${GOOGLE_ADMIN_EMAILS:-}
+      GOOGLE_DEFAULT_ROLE: ${GOOGLE_DEFAULT_ROLE:-reader}
     ports:
       - "8000:8000"
     command: >

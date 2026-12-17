@@ -151,6 +151,8 @@ GA4 results are also cached per property in `ga4_service` and stale data is retu
 
 Three roles: `admin` (CRUD everything), `reader` (GET only), `comercial` (can create/delete promotions). JWT payload carries `sub` (user id) and `role`. Dependency functions in `api/deps.py`: `get_current_user`, `require_admin`, `require_admin_or_comercial`.
 
+**Google SSO**: `POST /auth/google` takes a Google Identity Services ID token, verifies it (`services/google_sso.py`: signature/audience via `google-auth`, then pure `check_claims()` requiring a verified email whose domain is in `GOOGLE_ALLOWED_DOMAINS` *and* matches the Workspace `hd` claim, so personal Gmail can't pass) and returns the same JWT as `/auth/login`. Unknown users are created on first login with `GOOGLE_DEFAULT_ROLE` (reader) and a random password; emails in `GOOGLE_ADMIN_EMAILS` are promoted to admin; other existing roles are kept. Disabled when `GOOGLE_CLIENT_ID` is empty: `GET /auth/google/config` (public) tells `/login` whether to render the button. The OAuth client (Web) needs the site origin in "Authorized JavaScript origins".
+
 Frontend: JWT stored in a cookie (`access_token`, 1-day expiry) via `js-cookie`. `AuthProvider` (`lib/auth.tsx`) provides `useAuth()` hook throughout the app. `AuthGuard` component wraps each protected page and redirects to `/login` if not authenticated. On 401 response the axios interceptor in `lib/api.ts` clears the cookie and redirects to `/login`.
 
 ### Frontend pages
