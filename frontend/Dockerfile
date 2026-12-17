@@ -12,6 +12,10 @@ RUN npm run build
 FROM node:20-alpine AS runner
 WORKDIR /app
 ENV NODE_ENV=production
+# Next standalone escucha en $HOSTNAME, que Docker fija al id del contenedor (solo la IP de la primera red).
+# 0.0.0.0 para que responda también en proxy-net (Nginx Proxy Manager).
+ENV HOSTNAME=0.0.0.0
+ENV PORT=3000
 COPY --from=builder /app/.next/standalone ./
 COPY --from=builder /app/.next/static ./.next/static
 COPY --from=builder /app/public ./public
