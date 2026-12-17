@@ -31,7 +31,8 @@ services:
       COMERCIAL_EMAIL: ${COMERCIAL_EMAIL}
       COMERCIAL_PASSWORD: ${COMERCIAL_PASSWORD}
     ports:
-      - "${BACKEND_PORT:-8040}:8000"
+      # Solo localhost: desde afuera se entra por el dominio (Cloudflare Tunnel → NPM → frontend).
+      - "${BIND_ADDR:-127.0.0.1}:${BACKEND_PORT:-8040}:8000"
     command: >
       sh -c "python -c 'import os,psycopg2;c=psycopg2.connect(os.environ[\"DATABASE_URL\"]);x=c.cursor();[x.execute(f\"ALTER TABLE clients ADD COLUMN IF NOT EXISTS {n} {t}\") for n,t in [(\"logo_data\",\"BYTEA\"),(\"logo_filename\",\"VARCHAR\")]];c.commit();c.close();print(\"columns patched\")' 2>/dev/null; python -m app.db.init_db && python -m app.db.seed && uvicorn app.main:app --host 0.0.0.0 --port 8000"
 
@@ -44,7 +45,19 @@ services:
     environment:
       BACKEND_URL: http://backend:8000
     ports:
-      - "${FRONTEND_PORT:-3040}:3000"
+      # Solo localhost (debug por SSH). El tráfico real llega por la red del proxy, no por la IP del servidor.
+      - "${BIND_ADDR:-127.0.0.1}:${FRONTEND_PORT:-3040}:3000"
+    networks:
+      default:
+      proxy:
+        aliases:
+          - deploy-frontend   # en Nginx Proxy Manager: http://deploy-frontend:3000
 
 volumes:
   postgres_data:
+
+networks:
+  # Red del Nginx Proxy Manager y de cloudflared (creada fuera de este stack).
+  proxy:
+    external: true
+    name: ${PROXY_NETWORK:-proxy-net}

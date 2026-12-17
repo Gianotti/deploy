@@ -67,7 +67,7 @@ docker-compose up --build
 docker-compose down -v
 ```
 
-Production uses `docker-compose.prod.yml` (env-var-driven secrets/ports, no host Postgres port, `restart: unless-stopped`). `redeploy-prod.sh [--no-cache]` pulls latest git, rebuilds backend+frontend images, and force-recreates them — needed because the prod host (Portainer) only re-applies `command:` on redeploy, not image rebuilds.
+Production uses `docker-compose.prod.yml` (env-var-driven secrets/ports, no host Postgres port, `restart: unless-stopped`). Backend/frontend ports are bound to `BIND_ADDR` (default `127.0.0.1`) so the app is not reachable by server IP; public traffic comes Cloudflare Tunnel → Nginx Proxy Manager → `http://deploy-frontend:3000` over the external Docker network `PROXY_NETWORK` (default `proxy-net`), which must exist on the host. `redeploy-prod.sh [--no-cache]` pulls latest git, rebuilds backend+frontend images, and force-recreates them — needed because the prod host (Portainer) only re-applies `command:` on redeploy, not image rebuilds.
 
 ## Architecture
 
