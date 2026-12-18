@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
+from app.api.deps import get_current_user
 from app.db.base import get_db
 from app.models.client import Client
 from app.models.country import Country
@@ -20,7 +21,9 @@ from app.services import tracker
 from app.services.bot_detection import assess_bot_suspicion
 from app.services import cloudflare_service
 
-router = APIRouter(prefix="/public", tags=["public"])
+# Despite the name, every /public/* route requires login (the whole site is behind Google SSO);
+# "public" now means "any role", and the payloads stay safe to show to any logged-in user.
+router = APIRouter(prefix="/public", tags=["public"], dependencies=[Depends(get_current_user)])
 
 
 class PublicTeamOut(BaseModel):

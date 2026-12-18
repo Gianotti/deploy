@@ -71,6 +71,12 @@ function GoogleButton({ dark, onCredential, onError }: {
   );
 }
 
+/** Where to go after logging in: the page that sent the user here (?next=), same-site paths only. */
+function afterLogin(): string {
+  const next = new URLSearchParams(window.location.search).get("next") || "";
+  return next.startsWith("/") && !next.startsWith("//") && !next.startsWith("/login") ? next : "/dashboard";
+}
+
 export default function LoginPage() {
   const { login, loginWithGoogle } = useAuth();
   const { theme, toggle } = useTheme();
@@ -86,7 +92,7 @@ export default function LoginPage() {
     setLoading(true);
     try {
       await login(email, password);
-      router.push("/dashboard");
+      router.push(afterLogin());
     } catch {
       setError("Credenciales incorrectas");
     } finally {
@@ -99,7 +105,7 @@ export default function LoginPage() {
     setLoading(true);
     try {
       await loginWithGoogle(credential);
-      router.push("/dashboard");
+      router.push(afterLogin());
     } catch (err) {
       setError(extractError(err));
     } finally {

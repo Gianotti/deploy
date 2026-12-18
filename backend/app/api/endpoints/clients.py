@@ -4,7 +4,7 @@ from fastapi.responses import Response
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.api.deps import get_current_user, require_admin
+from app.api.deps import get_current_user, get_user_from_header_or_cookie, require_admin
 from app.db.base import get_db
 from app.models.client import Client
 from app.schemas.client import ClientCreate, ClientOut, ClientUpdate
@@ -110,9 +110,9 @@ def delete_logo(client_id: int, db: Session = Depends(get_db)):
     return _out(c)
 
 
-@router.get("/{client_id}/logo")
+@router.get("/{client_id}/logo", dependencies=[Depends(get_user_from_header_or_cookie)])
 def get_logo(client_id: int, db: Session = Depends(get_db)):
-    """Sirve el logo del cliente (sin autenticación para usar en landing)."""
+    """Sirve el logo del cliente. Lo pide un <img>, así que acepta la cookie de sesión."""
     c = db.get(Client, client_id)
     if not c or not c.logo_data:
         raise HTTPException(404, "Logo no encontrado")

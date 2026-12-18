@@ -19,7 +19,10 @@ export default function AuthGuard({ children, allowedRoles, wide = false }: Prop
 
   useEffect(() => {
     if (loading) return;
-    if (!user) { router.replace("/login"); return; }
+    if (!user) {
+      router.replace(`/login?next=${encodeURIComponent(window.location.pathname + window.location.search)}`);
+      return;
+    }
     if (allowedRoles && !allowedRoles.includes(user.role)) router.replace("/dashboard");
   }, [user, loading, router, allowedRoles]);
 

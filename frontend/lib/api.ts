@@ -37,7 +37,10 @@ api.interceptors.response.use(
     if (err.response?.status === 401) {
       Cookies.remove("access_token");
       // En /login un 401 es "credenciales/cuenta rechazada": recargar borraría el mensaje de error.
-      if (window.location.pathname !== "/login") window.location.href = "/login";
+      if (window.location.pathname !== "/login") {
+        const next = window.location.pathname + window.location.search;
+        window.location.href = `/login?next=${encodeURIComponent(next)}`;
+      }
     }
     return Promise.reject(err);
   }

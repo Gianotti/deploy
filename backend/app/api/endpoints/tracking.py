@@ -4,9 +4,10 @@ El endpoint de ping es público y devuelve un GIF 1x1 transparente para
 poder usarse como Custom Image tag en GTM sin CORS ni restricciones.
 """
 
-from fastapi import APIRouter, Response
+from fastapi import APIRouter, Depends, Response
 from fastapi.responses import Response as FastAPIResponse
 
+from app.api.deps import get_current_user
 from app.services import tracker
 
 router = APIRouter(prefix="/tracking", tags=["tracking"])
@@ -38,7 +39,8 @@ def ping(client_id: int):
     )
 
 
-@router.get("/active")
+@router.get("/active", dependencies=[Depends(get_current_user)])
 def get_all_active():
-    """Retorna usuarios activos (últimos 5 min) por client_id. No requiere auth."""
+    """Retorna usuarios activos (últimos 5 min) por client_id. Requiere login (solo /ping es abierto,
+    porque lo disparan los navegadores de los compradores vía GTM)."""
     return tracker.all_active()
