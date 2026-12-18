@@ -28,3 +28,11 @@ def test_last_used_written_at_most_once_a_minute():
     assert k.should_touch(None, NOW)
     assert not k.should_touch(NOW - timedelta(seconds=30), NOW)
     assert k.should_touch(NOW - timedelta(seconds=61), NOW)
+
+
+def test_admin_readonly_acts_as_admin_but_only_reads():
+    assert k.user_role("admin_readonly") == "admin" and k.user_role("reader") == "reader"
+    assert k.allows_method("admin_readonly", "get") and k.allows_method("admin_readonly", "OPTIONS")
+    for m in ("POST", "PUT", "PATCH", "DELETE"):
+        assert not k.allows_method("admin_readonly", m)
+        assert k.allows_method("admin", m)

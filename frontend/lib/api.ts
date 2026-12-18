@@ -1020,7 +1020,7 @@ export async function previewExecDigest(): Promise<string> {
 
 // ─── API keys (admin) ────────────────────────────────────────────────────────
 
-export type ApiKeyRole = "reader" | "comercial" | "admin";
+export type ApiKeyRole = "reader" | "comercial" | "admin" | "admin_readonly";
 export interface ApiKeyItem {
   id: number; name: string; prefix: string; role: ApiKeyRole; created_by: string | null;
   created_at: string; expires_at: string | null; last_used_at: string | null; revoked_at: string | null;

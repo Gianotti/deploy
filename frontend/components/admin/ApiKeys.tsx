@@ -10,7 +10,13 @@ import { createApiKey, deleteApiKey, extractError, getApiKeys, revokeApiKey, typ
 
 const muted = "text-gray-500 dark:text-gray-400";
 const ROLE_LABEL: Record<ApiKeyRole, string> = {
-  reader: "Lectura (solo GET)", comercial: "Comercial (lectura + promociones)", admin: "Admin (todo menos API keys)",
+  reader: "Lectura (solo GET)",
+  admin_readonly: "Admin solo lectura (lee todo, no modifica)",
+  comercial: "Comercial (lectura + promociones)",
+  admin: "Admin (todo menos API keys)",
+};
+const ROLE_SHORT: Record<ApiKeyRole, string> = {
+  reader: "lectura", admin_readonly: "admin solo lectura", comercial: "comercial", admin: "admin",
 };
 const EXPIRY = [
   { value: "30", label: "30 días" }, { value: "90", label: "90 días" }, { value: "365", label: "1 año" }, { value: "", label: "Nunca" },
@@ -141,7 +147,7 @@ curl -H "X-API-Key: dwm_…" "${origin}/api/integrators/traffic?minutes=60"`}</p
                   <tr key={k.id} className="border-b border-gray-100 dark:border-navy-800 text-gray-700 dark:text-gray-200 align-top">
                     <td className="py-2 pr-3 font-medium text-gray-900 dark:text-white">{k.name}</td>
                     <td className="py-2 pr-3 font-mono text-xs whitespace-nowrap">{k.prefix}…</td>
-                    <td className="py-2 pr-3 whitespace-nowrap">{k.role}</td>
+                    <td className="py-2 pr-3 whitespace-nowrap">{ROLE_SHORT[k.role] ?? k.role}</td>
                     <td className="py-2 pr-3"><span className={`rounded-full px-2 py-0.5 text-xs ${STATE[k.state].cls}`}>{STATE[k.state].label}</span></td>
                     <td className="py-2 pr-3 whitespace-nowrap">{fmt(k.last_used_at)}</td>
                     <td className="py-2 pr-3 whitespace-nowrap">{k.expires_at ? fmt(k.expires_at) : "Nunca"}</td>
