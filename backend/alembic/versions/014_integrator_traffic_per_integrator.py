@@ -24,6 +24,8 @@ T = "integrator_traffic_days"
 def upgrade():
     op.add_column(T, sa.Column("integrator_id", sa.Integer(),
                                sa.ForeignKey("integrators.id", ondelete="CASCADE"), nullable=True))
+    # Drop the old one-row-per-client-day constraint *before* inserting the split rows.
+    op.drop_constraint("uq_integrator_traffic_days_day_client", T, type_="unique")
     conn = op.get_bind()
     valid = {r[0] for r in conn.execute(sa.text("SELECT id FROM integrators"))}
     rows = conn.execute(sa.text(
@@ -40,7 +42,6 @@ def upgrade():
                  # and kept as is if Cloudflare refuses it.
                  "sig": sig, "data": json.dumps(entry), "updated_at": updated_at})
     conn.execute(sa.text(f"DELETE FROM {T} WHERE integrator_id IS NULL"))
-    op.drop_constraint("uq_integrator_traffic_days_day_client", T, type_="unique")
     op.alter_column(T, "integrator_id", nullable=False)
     op.create_unique_constraint("uq_integrator_traffic_days_day_client_integrator", T,
                                 ["day", "client_id", "integrator_id"])
