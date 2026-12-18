@@ -41,6 +41,17 @@ async def lifespan(app: FastAPI):
     scheduler.add_job(integrator_sync_job, "cron", minute=7, id="integrator_days", replace_existing=True,
                       max_instances=1, coalesce=True, next_run_time=_dt.utcnow() + _td(minutes=2))
 
+    # Envío programado del reporte mensual de integradores (IntegrationConfig "integrator_report_schedule")
+    from app.api.endpoints.integrator_reports import load_schedule
+    from app.scheduler import rebuild_integrator_report_job
+    db4 = SessionLocal()
+    try:
+        rebuild_integrator_report_job(load_schedule(db4))
+    except Exception as e:
+        print(f"[integrator report] no se pudo programar: {e}")
+    finally:
+        db4.close()
+
     # Resumen semanal de negocio a Google Chat (config en IntegrationConfig "executive_digest")
     from app.api.endpoints.executive import load_digest_config
     from app.scheduler import rebuild_digest_job

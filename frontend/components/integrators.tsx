@@ -14,6 +14,7 @@ import { num, pctFmt } from "@/components/executive/parts";
 import { fmtBytes } from "@/components/executive/cloudflare";
 import { useAuth } from "@/lib/auth";
 import { MonthlyStatsButton } from "@/components/integratorMonthly";
+import { ReportSchedule } from "@/components/integratorSchedule";
 import {
   createIntegrator, deleteIntegrator, extractError, getClients, getIntegratorCallers, getIntegrators, getIntegratorTraffic, getPublicIntegratorTraffic, updateIntegrator,
   type Integrator, type IntegratorCallers, type IntegratorInput, type IntegratorTraffic, type IntegratorTrafficRow,
@@ -764,12 +765,13 @@ function Abm() {
 }
 
 export function IntegratorsAdmin() {
-  const [view, setView] = useState<"monitor" | "abm">("monitor");
+  const [view, setView] = useState<"monitor" | "abm" | "schedule">("monitor");
   return (
     <div className="space-y-4">
       <Segmented label="Ver" value={view} onChange={setView}
-                 options={[{ value: "monitor", label: "Monitor" }, { value: "abm", label: "Administrar" }]} />
-      {view === "monitor" ? <Monitor /> : <Abm />}
+                 options={[{ value: "monitor", label: "Monitor" }, { value: "abm", label: "Administrar" },
+                           { value: "schedule", label: "Envío periódico" }]} />
+      {view === "monitor" ? <Monitor /> : view === "abm" ? <Abm /> : <ReportSchedule />}
     </div>
   );
 }

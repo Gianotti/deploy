@@ -12,6 +12,9 @@ lives in the pure services/integrator_monthly.py; this module does the I/O and t
 - GET  /integrators/{id}/monthly       one integrator, summed over all its clients (auth)
 - POST /integrators/{id}/monthly/send  same, e-mailed to INTEGRATOR_REPORT_TO (auth)
 - /public/integrators/monthly[/send]?client_id=&integrator_id=  one integrator on one client (landing)
+- GET/POST /integrators/report-schedule, POST /integrators/report-schedule/run  scheduled sending (admin):
+  on the chosen days of the month (e.g. 10, 20 and the last day) each selected integrator's
+  month-to-date report is e-mailed; config in IntegrationConfig "integrator_report_schedule".
 """
 import json
 import threading
@@ -20,14 +23,16 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel, field_validator
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.api.deps import get_current_user
+from app.api.deps import get_current_user, require_admin
 from app.api.endpoints.integrators import monitored_hosts
 from app.core.config import settings
 from app.db.base import get_db
 from app.models.client import Client
+from app.models.integration_config import IntegrationConfig
 from app.models.integrator import Integrator, IntegratorTrafficDay
 from app.services import cloudflare_service, mailer
 from app.services import integrator_monthly as monthly
@@ -294,3 +299,164 @@ def send_integrator_monthly(integrator_id: int, month: str | None = Query(None),
                             _=Depends(get_current_user)):
     report = build_monthly(db, integrator_id, month=month)
     return send_monthly(report, ("integrator", integrator_id, report["month"]), SEND_COOLDOWN_AUTH)
+
+
+# ── Scheduled sending (admin) ─────────────────────────────────────────────────
+
+SCHEDULE_KEY = "integrator_report_schedule"
+_run_lock = threading.Lock()
+
+
+class ScheduleConfig(BaseModel):
+    enabled: bool = False
+    days: list[str] = ["10", "20", "last"]   # day of month, "last" = último día
+    time: str = "21:00"                      # HH:MM UTC (18:00 Argentina)
+    integrator_ids: list[int] = []           # empty = every active integrator linked to a client
+
+    @field_validator("days", mode="before")
+    @classmethod
+    def _days(cls, v):
+        return monthly.schedule_days(v)
+
+    @field_validator("time")
+    @classmethod
+    def _time(cls, v: str) -> str:
+        try:
+            h, m = map(int, v.split(":"))
+            ok = 0 <= h < 24 and 0 <= m < 60
+        except ValueError:
+            ok = False
+        if not ok:
+            raise ValueError("time debe tener formato HH:MM")
+        return f"{h:02d}:{m:02d}"
+
+
+def _config_row(db: Session) -> IntegrationConfig | None:
+    return db.query(IntegrationConfig).filter(IntegrationConfig.key == SCHEDULE_KEY).first()
+
+
+def _load_raw(db: Session) -> dict:
+    row = _config_row(db)
+    try:
+        return json.loads(row.value) if row else {}
+    except Exception:  # noqa: BLE001 — corrupt row → defaults (disabled)
+        return {}
+
+
+def load_schedule(db: Session) -> ScheduleConfig:
+    raw = _load_raw(db)
+    try:
+        return ScheduleConfig(**{k: v for k, v in raw.items() if k != "last_run"})
+    except Exception:  # noqa: BLE001
+        return ScheduleConfig()
+
+
+def _store(db: Session, cfg: ScheduleConfig, last_run: dict | None) -> None:
+    value = json.dumps({**cfg.model_dump(), "last_run": last_run})
+    row = _config_row(db)
+    if row:
+        row.value = value
+    else:
+        db.add(IntegrationConfig(key=SCHEDULE_KEY, value=value))
+    db.commit()
+
+
+def _schedule_payload(db: Session) -> dict:
+    cfg = load_schedule(db)
+    job = None
+    try:
+        from app.scheduler import scheduler
+
+        job = scheduler.get_job("integrator_report")
+    except Exception:  # noqa: BLE001
+        pass
+    nxt = job.next_run_time if job else None
+    return {**cfg.model_dump(), "last_run": _load_raw(db).get("last_run"),
+            "next_run": nxt.isoformat() if nxt else None, "running": _run_lock.locked(),
+            "mail": {"configured": mailer.configured(), "to": split_list(settings.INTEGRATOR_REPORT_TO)},
+            "cloudflare": bool(_creds(db))}
+
+
+def run_scheduled(manual: bool = False) -> None:
+    """Brings each selected integrator's month up to date (waiting for Cloudflare, unlike the
+    report endpoints) and e-mails its month-to-date report, one e-mail per integrator."""
+    from app.db.base import SessionLocal
+
+    if not _run_lock.acquire(blocking=False):
+        return
+    db = SessionLocal()
+    started = datetime.now(timezone.utc).replace(microsecond=0)
+    sent, errors = [], []
+    try:
+        cfg = load_schedule(db)
+        if not manual and not cfg.enabled:
+            return
+        to = split_list(settings.INTEGRATOR_REPORT_TO)
+        creds = _creds(db)
+        if not mailer.configured() or not to:
+            errors.append("El envío de correo no está configurado en el servidor (Postmark)")
+        elif not creds:
+            errors.append("Cloudflare no está configurado")
+        else:
+            now = started
+            days = monthly.month_days(now.date().replace(day=1), now.date())
+            active = _active(db)
+            wanted = set(cfg.integrator_ids)
+            targets = [i for i in active if i["client_ids"] and (not wanted or i["id"] in wanted)]
+            clients = {c.id: c for c in db.query(Client).filter(
+                Client.id.in_({cid for i in targets for cid in i["client_ids"]})).all()} if targets else {}
+            for it in targets:
+                try:
+                    for cid in it["client_ids"]:
+                        if cid in clients:
+                            sync_pair(db, creds, clients[cid], it, active, days, now)
+                    report = build_monthly(db, it["id"])
+                    title = report["title"]
+                    mailer.send_mail(to, monthly.report_subject(report, title), monthly.report_text(report, title),
+                                     monthly.report_html(report, title))
+                    sent.append(it["name"])
+                except Exception as e:  # noqa: BLE001 — one integrator failing doesn't stop the rest
+                    db.rollback()
+                    detail = e.detail if isinstance(e, HTTPException) else str(e)
+                    errors.append(f"{it['name']}: {str(detail)[:200]}")
+            if not targets:
+                errors.append("No hay integradores activos vinculados a clientes")
+        _store(db, cfg, {"at": started.isoformat(), "manual": manual, "sent": sent, "errors": errors})
+    except Exception as e:  # noqa: BLE001
+        db.rollback()
+        print(f"[integrator report] {e}")
+    finally:
+        db.close()
+        _run_lock.release()
+
+
+def scheduled_job() -> None:
+    run_scheduled(manual=False)
+
+
+@router.get("/report-schedule", dependencies=[Depends(require_admin)])
+def get_report_schedule(db: Session = Depends(get_db)):
+    return _schedule_payload(db)
+
+
+@router.post("/report-schedule", dependencies=[Depends(require_admin)])
+def save_report_schedule(payload: ScheduleConfig, db: Session = Depends(get_db)):
+    from app.scheduler import rebuild_integrator_report_job
+
+    if payload.enabled and not payload.days:
+        raise HTTPException(400, "Elegí al menos un día del mes")
+    _store(db, payload, _load_raw(db).get("last_run"))
+    rebuild_integrator_report_job(payload)
+    return _schedule_payload(db)
+
+
+@router.post("/report-schedule/run", status_code=202, dependencies=[Depends(require_admin)])
+def run_report_schedule_now(db: Session = Depends(get_db)):
+    """Sends now in the background (it waits for Cloudflare, which can take minutes)."""
+    if _run_lock.locked():
+        raise HTTPException(409, "Ya hay un envío en curso")
+    if not mailer.configured() or not split_list(settings.INTEGRATOR_REPORT_TO):
+        raise HTTPException(400, "El envío de correo no está configurado en el servidor (Postmark)")
+    threading.Thread(target=run_scheduled, kwargs={"manual": True}, daemon=True,
+                     name="integrator-report-run").start()
+    return {"started": True}

@@ -967,6 +967,33 @@ export async function sendIntegratorMonthly(t: MonthlyTarget): Promise<{ sent: b
   return (await api.post(`${monthlyUrl(t)}/send`, null, { params: monthlyParams(t) })).data;
 }
 
+/** Scheduled e-mail of every selected integrator's month-to-date report (admin). */
+export interface IntegratorReportSchedule {
+  enabled: boolean;
+  /** "1".."28" or "last" (último día del mes). */
+  days: string[];
+  /** HH:MM UTC. */
+  time: string;
+  /** Empty = every active integrator linked to a client. */
+  integrator_ids: number[];
+  last_run?: { at: string; manual: boolean; sent: string[]; errors: string[] } | null;
+  next_run?: string | null;
+  running?: boolean;
+  mail?: { configured: boolean; to: string[] };
+  cloudflare?: boolean;
+}
+export async function getIntegratorReportSchedule(): Promise<IntegratorReportSchedule> {
+  return (await api.get<IntegratorReportSchedule>("/integrators/report-schedule")).data;
+}
+export async function saveIntegratorReportSchedule(c: IntegratorReportSchedule): Promise<IntegratorReportSchedule> {
+  const { enabled, days, time, integrator_ids } = c;
+  return (await api.post<IntegratorReportSchedule>("/integrators/report-schedule", { enabled, days, time, integrator_ids })).data;
+}
+/** Starts sending now in the background; poll getIntegratorReportSchedule() until !running. */
+export async function runIntegratorReportSchedule(): Promise<void> {
+  await api.post("/integrators/report-schedule/run");
+}
+
 export interface ExecDigestConfig {
   enabled: boolean;
   webhook_url: string | null;

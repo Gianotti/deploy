@@ -114,3 +114,15 @@ def test_email_renders_and_escapes():
     assert "Requests: 1.234" in text and "diciembre 2026" in text
     assert "Sin&lt;cro&gt;" in html and "/a&lt;b&gt;" in html and "<cro>" not in html
     assert m.report_subject(r, "Tienda") == "Estadísticas de integradores · Tienda · diciembre 2026"
+
+
+def test_schedule_days_sorted_dedup_last_at_end():
+    assert m.schedule_days(["last", "20", "10", 10, "Último"]) == ["10", "20", "last"]
+    assert m.cron_days(m.schedule_days(["10", "20", "last"])) == "10,20,last"
+    assert m.schedule_days([]) == []
+
+
+@pytest.mark.parametrize("bad", ["0", "29", "31", "x"])
+def test_schedule_days_rejects_days_not_in_every_month(bad):
+    with pytest.raises(ValueError):
+        m.schedule_days([bad])

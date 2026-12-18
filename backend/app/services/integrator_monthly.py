@@ -49,6 +49,32 @@ def month_label(first: date) -> str:
     return f"{_MONTHS[first.month - 1]} {first.year}"
 
 
+# ── Scheduled sending ────────────────────────────────────────────────────────
+
+def schedule_days(values) -> list[str]:
+    """Days of the month the report is e-mailed: '1'..'28' or 'last' (29–31 don't exist every
+    month, use 'last'). Deduplicated, sorted, 'last' at the end."""
+    out: set[str] = set()
+    for v in values or []:
+        v = str(v).strip().lower()
+        if v in ("last", "ultimo", "último"):
+            out.add("last")
+            continue
+        try:
+            n = int(v)
+        except ValueError:
+            raise ValueError(f"Día inválido: {v!r}")
+        if not 1 <= n <= 28:
+            raise ValueError("Los días van del 1 al 28; para fin de mes usá 'último día'")
+        out.add(str(n))
+    return sorted((d for d in out if d != "last"), key=int) + (["last"] if "last" in out else [])
+
+
+def cron_days(days: list[str]) -> str:
+    """APScheduler CronTrigger `day` expression, e.g. ['10', '20', 'last'] -> '10,20,last'."""
+    return ",".join(days)
+
+
 # ── Stored days ──────────────────────────────────────────────────────────────
 
 def signature(owner: dict[str, int], ua_owner: list[tuple[str, int]], path_owner: dict[int, list[str]]) -> str:

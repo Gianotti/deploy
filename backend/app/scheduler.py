@@ -68,6 +68,29 @@ def rebuild_digest_job(cfg) -> None:
     )
 
 
+# ── Integrator monthly report e-mail ─────────────────────────────────────────
+
+def rebuild_integrator_report_job(cfg) -> None:
+    """(Re)creates the `integrator_report` job (days of the month, e.g. 10,20,last) or removes it."""
+    from app.api.endpoints.integrator_reports import scheduled_job
+    from app.services.integrator_monthly import cron_days
+
+    if scheduler.get_job("integrator_report"):
+        scheduler.remove_job("integrator_report")
+    if not cfg or not cfg.enabled or not cfg.days:
+        return
+    hour, minute = map(int, cfg.time.split(":"))
+    scheduler.add_job(
+        scheduled_job,
+        CronTrigger(day=cron_days(cfg.days), hour=hour, minute=minute, timezone="UTC"),
+        id="integrator_report",
+        replace_existing=True,
+        max_instances=1,
+        coalesce=True,
+        misfire_grace_time=3600,   # a restart around the send time still sends
+    )
+
+
 # ── Team notifications ─────────────────────────────────────────────────────────
 
 def _team_notify_job(team_id: int, slot_id: int):
