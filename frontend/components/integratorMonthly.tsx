@@ -249,7 +249,7 @@ function MonthlyStatsModal({ target, onClose }: { target: MonthlyTarget; onClose
             {sent && <span className="text-up">Enviado a {sent}</span>}
             {sendError && <span className="text-down">{sendError}</span>}
             {!sent && !sendError && data && !data.mail.configured && (
-              <span className={muted}>El envío por correo no está configurado en el servidor (SMTP).</span>
+              <span className={muted}>El envío por correo no está configurado en el servidor (Postmark).</span>
             )}
           </p>
           <button type="button" onClick={() => data && downloadCsv(data)} disabled={!data} className="btn-secondary disabled:opacity-50">

@@ -13,12 +13,10 @@ class Settings(BaseSettings):
     GOOGLE_ADMIN_EMAILS: str = ""                 # entran (o pasan) a admin al ingresar
     GOOGLE_DEFAULT_ROLE: str = "reader"           # rol de los usuarios nuevos
 
-    # Correo saliente (reporte mensual de integradores). Vacío = no se envía.
-    SMTP_HOST: str = ""                           # p. ej. smtp.gmail.com
-    SMTP_PORT: int = 587                          # 587 = STARTTLS, 465 = SSL
-    SMTP_USER: str = ""
-    SMTP_PASSWORD: str = ""                       # en Google Workspace: contraseña de aplicación
-    SMTP_FROM: str = ""                           # vacío = SMTP_USER
+    # Correo saliente vía Postmark (reporte mensual de integradores). Vacío = no se envía.
+    POSTMARK_SERVER_TOKEN: str = ""
+    POSTMARK_MESSAGE_STREAM: str = "outbound"
+    MAIL_FROM: str = ""                           # firma o dominio verificado en Postmark
     INTEGRATOR_REPORT_TO: str = "integradores@avenida.com"   # separados por coma
 
     class Config:

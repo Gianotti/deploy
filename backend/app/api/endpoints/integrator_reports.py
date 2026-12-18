@@ -198,7 +198,7 @@ def build_monthly(db: Session, *, client_id: int | None = None, integrator_id: i
 def send_monthly(report: dict, key: tuple, cooldown: int) -> dict:
     to = report["mail"]["to"]
     if not report["mail"]["configured"] or not to:
-        raise HTTPException(400, "El envío de correo no está configurado en el servidor (SMTP_*)")
+        raise HTTPException(400, "El envío de correo no está configurado en el servidor (Postmark)")
     last = _last_sent.get(key)
     if last and time.time() - last < cooldown:
         wait = int(cooldown - (time.time() - last)) // 60 + 1

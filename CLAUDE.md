@@ -151,7 +151,7 @@ GA4 results are also cached per property in `ga4_service` and stale data is retu
 - `GET /integrators/{id}/monthly` and `POST …/send` (auth): one integrator, summed across its clients, with a per-client row.
 - `GET /public/integrators/monthly?client_id=` and `POST …/send` (public): one client, all its integrators.
 
-Both take an optional `month=YYYY-MM`. Sending uses SMTP (`services/mailer.py`, settings `SMTP_HOST/PORT/USER/PASSWORD/FROM`; port 465 = SSL, otherwise STARTTLS). Recipients are fixed on the server (`INTEGRATOR_REPORT_TO`, default `integradores@avenida.com`) and sends are throttled in memory (public 10 min per client and month, auth 1 min). UI: `components/integratorMonthly.tsx`, a modal with KPIs, a daily bar chart, status codes, top endpoints, CSV export and the send button. It opens from `<PublicIntegrators>` and from each integrator in the admin monitor.
+Both take an optional `month=YYYY-MM`. Sending uses the Postmark API (`services/mailer.py`, settings `POSTMARK_SERVER_TOKEN`, `POSTMARK_MESSAGE_STREAM` (default `outbound`), `MAIL_FROM`, which must be a sender signature or domain verified in Postmark). Recipients are fixed on the server (`INTEGRATOR_REPORT_TO`, default `integradores@avenida.com`) and sends are throttled in memory (public 10 min per client and month, auth 1 min). UI: `components/integratorMonthly.tsx`, a modal with KPIs, a daily bar chart, status codes, top endpoints, CSV export and the send button. It opens from `<PublicIntegrators>` and from each integrator in the admin monitor.
 
 ### Auth
 

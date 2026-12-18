@@ -1,34 +1,28 @@
-"""Outgoing e-mail over SMTP (settings SMTP_*). Used by the integrator monthly report."""
-import smtplib
-import ssl
-from email.message import EmailMessage
+"""Outgoing e-mail through Postmark's API (settings POSTMARK_*). Used by the integrator monthly report."""
+import requests
 
 from app.core.config import settings
 
+POSTMARK_URL = "https://api.postmarkapp.com/email"
+
 
 def configured() -> bool:
-    return bool(settings.SMTP_HOST and (settings.SMTP_FROM or settings.SMTP_USER))
+    return bool(settings.POSTMARK_SERVER_TOKEN and settings.MAIL_FROM)
 
 
 def send_mail(to: list[str], subject: str, text: str, html: str | None = None) -> None:
     if not configured():
-        raise RuntimeError("El envío de correo no está configurado (SMTP_HOST / SMTP_USER)")
-    msg = EmailMessage()
-    msg["From"] = settings.SMTP_FROM or settings.SMTP_USER
-    msg["To"] = ", ".join(to)
-    msg["Subject"] = subject
-    msg.set_content(text)
+        raise RuntimeError("El envío de correo no está configurado (POSTMARK_SERVER_TOKEN / MAIL_FROM)")
+    body = {"From": settings.MAIL_FROM, "To": ", ".join(to), "Subject": subject, "TextBody": text,
+            "MessageStream": settings.POSTMARK_MESSAGE_STREAM, "Tag": "integradores-mensual"}
     if html:
-        msg.add_alternative(html, subtype="html")
-    ctx = ssl.create_default_context()
-    if settings.SMTP_PORT == 465:
-        with smtplib.SMTP_SSL(settings.SMTP_HOST, settings.SMTP_PORT, context=ctx, timeout=20) as s:
-            if settings.SMTP_USER:
-                s.login(settings.SMTP_USER, settings.SMTP_PASSWORD)
-            s.send_message(msg)
-        return
-    with smtplib.SMTP(settings.SMTP_HOST, settings.SMTP_PORT, timeout=20) as s:
-        s.starttls(context=ctx)
-        if settings.SMTP_USER:
-            s.login(settings.SMTP_USER, settings.SMTP_PASSWORD)
-        s.send_message(msg)
+        body["HtmlBody"] = html
+    r = requests.post(POSTMARK_URL, json=body, timeout=20, headers={
+        "Accept": "application/json", "X-Postmark-Server-Token": settings.POSTMARK_SERVER_TOKEN})
+    if r.status_code != 200:
+        # Postmark answers {"ErrorCode": n, "Message": "..."} (e.g. unverified sender signature).
+        try:
+            msg = r.json().get("Message") or r.text
+        except ValueError:
+            msg = r.text
+        raise RuntimeError(f"Postmark {r.status_code}: {msg[:200]}")
