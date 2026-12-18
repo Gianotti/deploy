@@ -1017,3 +1017,25 @@ export async function testExecDigest(): Promise<void> {
 export async function previewExecDigest(): Promise<string> {
   return (await api.get<{ text: string }>("/executive/digest/preview")).data.text;
 }
+
+// ─── API keys (admin) ────────────────────────────────────────────────────────
+
+export type ApiKeyRole = "reader" | "comercial" | "admin";
+export interface ApiKeyItem {
+  id: number; name: string; prefix: string; role: ApiKeyRole; created_by: string | null;
+  created_at: string; expires_at: string | null; last_used_at: string | null; revoked_at: string | null;
+  state: "active" | "revoked" | "expired";
+}
+export async function getApiKeys(): Promise<ApiKeyItem[]> {
+  return (await api.get<ApiKeyItem[]>("/api-keys/")).data;
+}
+/** The plain `key` comes back only here, once. */
+export async function createApiKey(body: { name: string; role: ApiKeyRole; expires_in_days: number | null }): Promise<ApiKeyItem & { key: string }> {
+  return (await api.post("/api-keys/", body)).data;
+}
+export async function revokeApiKey(id: number): Promise<ApiKeyItem> {
+  return (await api.post<ApiKeyItem>(`/api-keys/${id}/revoke`)).data;
+}
+export async function deleteApiKey(id: number): Promise<void> {
+  await api.delete(`/api-keys/${id}`);
+}

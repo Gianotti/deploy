@@ -5,6 +5,7 @@ import AuthGuard from "@/components/AuthGuard";
 import ClientAvatar from "@/components/ClientAvatar";
 import { IntegratorsAdmin } from "@/components/integrators";
 import EndpointSecurity from "@/components/admin/EndpointSecurity";
+import ApiKeysTab from "@/components/admin/ApiKeys";
 import { useAuth } from "@/lib/auth";
 import {
   getCountries, createCountry, deleteCountry,
@@ -24,7 +25,7 @@ import {
 } from "@/lib/api";
 import type { Country, Client, DeployRule, PromoType, DeployStatus, Repository, Team } from "@/types";
 
-type Tab = "countries" | "clients" | "rules" | "notifications" | "ga4" | "cloudflare" | "repositories" | "teams" | "integrators";
+type Tab = "countries" | "clients" | "rules" | "notifications" | "ga4" | "cloudflare" | "repositories" | "teams" | "integrators" | "apikeys";
 
 const PROMO_TYPES: PromoType[] = ["PROMO_ESPECIAL", "PROMO_NORMAL"];
 const DEPLOY_STATUSES: DeployStatus[] = ["LIBRE", "RESTRINGIDO", "BLOQUEADO"];
@@ -1675,6 +1676,7 @@ const TABS: { id: Tab; label: string }[] = [
   { id: "repositories",  label: "🗂 Repositorios" },
   { id: "teams",         label: "👥 Equipos" },
   { id: "integrators",   label: "🔌 Integradores" },
+  { id: "apikeys",       label: "🔑 API Keys" },
 ];
 
 export default function AdminPage() {
@@ -1696,7 +1698,7 @@ export default function AdminPage() {
         )}
 
         <div className="flex gap-1 bg-gray-100 dark:bg-navy-800 border border-gray-200 dark:border-navy-700 rounded-xl p-1 overflow-x-auto">
-          {TABS.map(t => (
+          {TABS.filter(t => t.id !== "apikeys" || user?.role === "admin").map(t => (
             <button key={t.id} onClick={() => setTab(t.id)}
               className={`px-4 py-2 rounded-lg text-sm font-medium transition whitespace-nowrap ${
                 tab === t.id ? "bg-accent text-white" : "text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white"
@@ -1716,6 +1718,7 @@ export default function AdminPage() {
         {tab === "repositories"  && <RepositoriesTab />}
         {tab === "teams"         && <TeamsTab />}
         {tab === "integrators"   && <IntegratorsAdmin />}
+        {tab === "apikeys"       && user?.role === "admin" && <ApiKeysTab />}
       </div>
     </AuthGuard>
   );

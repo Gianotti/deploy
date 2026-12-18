@@ -55,7 +55,7 @@ npm run build    # also the only type check — there is no lint/tsc script
 npm run start
 ```
 
-There is no linter or formatter configured for either backend or frontend. Backend tests cover only pure functions with no DB or network: the rules engine (`test_engine.py`), CMO metrics (`test_executive.py`), GA4 bot heuristics (`test_bot_detection.py`), GA4 access merging (`test_ga4_access.py`) Cloudflare IP/UA classification (`test_cloudflare_classify.py`) Cloudflare live analytics summaries (`test_cloudflare_analytics.py`), integrator traffic (`test_integrators.py`) and the integrator monthly report (`test_integrator_monthly.py`). Keep new logic in these modules I/O-free so it stays testable the same way.
+There is no linter or formatter configured for either backend or frontend. Backend tests cover only pure functions with no DB or network: the rules engine (`test_engine.py`), CMO metrics (`test_executive.py`), GA4 bot heuristics (`test_bot_detection.py`), GA4 access merging (`test_ga4_access.py`) Cloudflare IP/UA classification (`test_cloudflare_classify.py`) Cloudflare live analytics summaries (`test_cloudflare_analytics.py`), integrator traffic (`test_integrators.py`) the integrator monthly report (`test_integrator_monthly.py`) and API keys (`test_api_keys.py`). Keep new logic in these modules I/O-free so it stays testable the same way.
 
 ### Docker (full stack)
 
@@ -160,6 +160,8 @@ Both take an optional `month=YYYY-MM`.
 **The whole site is behind login.** `frontend/middleware.ts` redirects every page without an `access_token` cookie to `/login?next=…` (only `/login`, `/api/*` and static assets are exempt), and `/login`, `AuthGuard` and the axios 401 handler send the user back to `next`. On the backend every route requires a JWT, including `/public/*` (router-level `get_current_user`; "public" only means "any role", and those payloads must stay safe for every logged-in user: no revenue, no residential IPs). Exceptions: `/auth/login`, `/auth/google[/config]`, and `GET /tracking/{id}/ping` (fired by shoppers' browsers via GTM). `GET /clients/{id}/logo` is loaded by `<img>`, so it accepts the session cookie too (`get_user_from_header_or_cookie`, GET only).
 
 
+**API keys** (`/admin` → API Keys, `components/admin/ApiKeys.tsx`, admin-only tab): table `api_keys` (migration `015_add_api_keys`) stores only the SHA-256 of `dwm_…` keys plus `prefix`, `role` (reader/comercial/admin), `expires_at`, `revoked_at`, `last_used_at` (written at most once a minute). `get_current_user` accepts `X-API-Key: dwm_…` or `Authorization: Bearer dwm_…` besides the JWT and returns a transient `User` (`id=0`, never persisted, `api_key_id` set) with the key's role, so every route works with a key the same as with a user of that role. Keys can't manage keys: `/api-keys` uses `require_admin_session`. The plain key is returned only by `POST /api-keys/`. External callers use the site's `/api/...` (the Next proxy forwards headers; middleware exempts `/api/`). Pure helpers in `services/api_keys.py`, tested in `test_api_keys.py`.
+
 Three roles: `admin` (CRUD everything), `reader` (GET only), `comercial` (can create/delete promotions). JWT payload carries `sub` (user id) and `role`. Dependency functions in `api/deps.py`: `get_current_user`, `require_admin`, `require_admin_or_comercial`.
 
 **Google SSO**: `POST /auth/google` takes a Google Identity Services ID token, verifies it (`services/google_sso.py`: signature/audience via `google-auth`, then pure `check_claims()` requiring a verified email whose domain is in `GOOGLE_ALLOWED_DOMAINS` *and* matches the Workspace `hd` claim, so personal Gmail can't pass) and returns the same JWT as `/auth/login`. Unknown users are created on first login with `GOOGLE_DEFAULT_ROLE` (reader) and a random password; emails in `GOOGLE_ADMIN_EMAILS` are promoted to admin; other existing roles are kept. Disabled when `GOOGLE_CLIENT_ID` is empty: `GET /auth/google/config` (public) tells `/login` whether to render the button. The OAuth client (Web) needs the site origin in "Authorized JavaScript origins".
@@ -173,7 +175,7 @@ Frontend: JWT stored in a cookie (`access_token`, 1-day expiry) via `js-cookie`.
 | `/dashboard` | Semáforo per-client: "¿puedo deployar ahora?" |
 | `/calendar` | Month grid with color-coded days + detail panel; PDF export is client-side (`@react-pdf/renderer`, `utils/exportCalendarPDF.tsx`) |
 | `/promotions` | List + create form (create/delete for admin + comercial) |
-| `/admin` | Tabbed admin panel: Countries, Clients, Deploy Rules, Notifications (Google Chat), GA4, Cloudflare, Repositories, Teams, Integrators |
+| `/admin` | Tabbed admin panel: Countries, Clients, Deploy Rules, Notifications (Google Chat), GA4, Cloudflare, Repositories, Teams, Integrators, API Keys |
 | `/executive` | CMO view (any logged-in role): 7-day business KPIs, per-client table, promo lift, upcoming promos. `/executive/[slug]` is the per-client detail |
 | `/landing` | Status page (login required like every page), auto-refreshing from `/public/status` |
 | `/landing/[slug]` | Per-client public detail page; slug comes from `clientSlug()` in `components/landing/parts.tsx` (accent-stripped kebab name, falling back to the id) |
@@ -196,6 +198,7 @@ Team → TeamChannel (webhook destinations), TeamNotificationSlot (time + messag
 Integrator (consumes = path prefixes) → IntegratorIP (single IPs, unique across integrators), IntegratorUserAgent (UA fragments, unique per integrator, shareable)
 Integrator ←→ Client (many-to-many via integrator_clients; traffic is only looked up on linked clients)
 IntegratorTrafficDay (client × integrator × UTC day) — stored integrator traffic for the monthly report
+ApiKey — programmatic access (hash only), acts with its role
 IntegrationConfig (key/value store) — GA4 service account JSON, Cloudflare creds, ecosystem_peak_today
 NotificationConfig (singleton row) — Google Chat webhook + up to 3 daily notification times
 ```
