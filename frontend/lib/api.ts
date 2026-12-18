@@ -944,14 +944,18 @@ export interface IntegratorMonthly {
   generated_at: string; timezone: string; days_in_period: number; unmeasured_days: string[];
   client_errors: { client_id: number; client_name: string; days: number }[];
   configured: boolean; truncated: boolean;
+  /** Missing days are being fetched from Cloudflare in the background: poll again. */
+  syncing: boolean; pending_days: number;
   mail: { configured: boolean; to: string[] };
   totals: MonthlyRow;
   integrators: (MonthlyRow & { id: number; name: string; clients: (MonthlyNumbers & { client_id: number; client_name: string })[] })[];
 }
-export type MonthlyTarget = { kind: "client"; clientId: number } | { kind: "integrator"; integratorId: number };
+/** One integrator: on one client (landing, public endpoint) or summed over all its clients (admin). */
+export type MonthlyTarget = { integratorId: number; clientId?: number };
 const monthlyUrl = (t: MonthlyTarget) =>
-  t.kind === "client" ? "/public/integrators/monthly" : `/integrators/${t.integratorId}/monthly`;
-const monthlyParams = (t: MonthlyTarget) => (t.kind === "client" ? { client_id: t.clientId } : {});
+  t.clientId != null ? "/public/integrators/monthly" : `/integrators/${t.integratorId}/monthly`;
+const monthlyParams = (t: MonthlyTarget) =>
+  (t.clientId != null ? { client_id: t.clientId, integrator_id: t.integratorId } : {});
 export async function getIntegratorMonthly(t: MonthlyTarget): Promise<IntegratorMonthly> {
   return (await api.get<IntegratorMonthly>(monthlyUrl(t), { params: monthlyParams(t) })).data;
 }

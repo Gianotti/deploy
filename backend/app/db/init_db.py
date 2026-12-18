@@ -71,6 +71,16 @@ def _patch_missing_columns() -> None:
             conn.execute(text("ALTER TABLE clients ADD COLUMN api_hosts TEXT"))
             print("  → clients.api_hosts added")
 
+        # Stored integrator traffic became per integrator (migration 014); old rows are just dropped.
+        if has_table("integrator_traffic_days") and "integrator_id" not in existing_cols("integrator_traffic_days"):
+            conn.execute(text("DELETE FROM integrator_traffic_days"))
+            conn.execute(text("ALTER TABLE integrator_traffic_days ADD COLUMN integrator_id INTEGER NOT NULL "
+                              "REFERENCES integrators(id) ON DELETE CASCADE"))
+            conn.execute(text("ALTER TABLE integrator_traffic_days DROP CONSTRAINT IF EXISTS "
+                              "uq_integrator_traffic_days_day_client"))
+            conn.execute(text("ALTER TABLE integrator_traffic_days ADD CONSTRAINT "
+                              "uq_integrator_traffic_days_day_client_integrator UNIQUE (day, client_id, integrator_id)"))
+            print("  → integrator_traffic_days.integrator_id added")
         # A User-Agent may be shared by several integrators (migration 010).
         if has_table("integrator_user_agents"):
             conn.execute(text(

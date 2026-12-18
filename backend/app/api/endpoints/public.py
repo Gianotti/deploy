@@ -261,20 +261,22 @@ def public_integrators(client_id: int, minutes: int = 60, db: Session = Depends(
 
 
 @router.get("/integrators/monthly")
-def public_integrators_monthly(client_id: int, month: str | None = None, db: Session = Depends(get_db)):
-    """Month-to-date integrator statistics of one client, for /landing/[slug] (no auth)."""
+def public_integrators_monthly(client_id: int, integrator_id: int, month: str | None = None,
+                               db: Session = Depends(get_db)):
+    """Month-to-date statistics of one integrator on one client, for /landing/[slug] (no auth)."""
     from app.api.endpoints.integrator_reports import build_monthly
 
-    return build_monthly(db, client_id=client_id, month=month)
+    return build_monthly(db, integrator_id, client_id=client_id, month=month)
 
 
 @router.post("/integrators/monthly/send")
-def public_integrators_monthly_send(client_id: int, month: str | None = None, db: Session = Depends(get_db)):
-    """E-mails that report to INTEGRATOR_REPORT_TO (fixed on the server; throttled per client)."""
+def public_integrators_monthly_send(client_id: int, integrator_id: int, month: str | None = None,
+                                    db: Session = Depends(get_db)):
+    """E-mails that report to INTEGRATOR_REPORT_TO (fixed on the server; throttled per pair)."""
     from app.api.endpoints.integrator_reports import SEND_COOLDOWN_PUBLIC, build_monthly, send_monthly
 
-    report = build_monthly(db, client_id=client_id, month=month)
-    return send_monthly(report, ("client", client_id, report["month"]), SEND_COOLDOWN_PUBLIC)
+    report = build_monthly(db, integrator_id, client_id=client_id, month=month)
+    return send_monthly(report, ("public", client_id, integrator_id, report["month"]), SEND_COOLDOWN_PUBLIC)
 
 
 @router.get("/status", response_model=PublicStatusOut)

@@ -2,10 +2,16 @@
 
 // "Enviar estadísticas del monitoreo": month-to-date integrator traffic, shown in a modal and
 // e-mailed (server-side recipients, INTEGRATOR_REPORT_TO).
-// - On /landing/[slug]: one client, all its integrators (GET /public/integrators/monthly).
-// - In /admin → Integradores: one integrator, summed over all its clients (GET /integrators/{id}/monthly).
+// Always one integrator (lighter Cloudflare queries):
+// - On /landing/[slug]: that integrator on that client (GET /public/integrators/monthly).
+// - In /admin → Integradores: summed over all its clients (GET /integrators/{id}/monthly).
+// The server answers with what is stored and fetches missing days in the background
+// (`syncing`): the modal polls until it is done.
 
 import { useCallback, useEffect, useState } from "react";
+
+const POLL_MS = 3000;
+const MAX_POLLS = 60;   // ~3 min, then show whatever is stored
 import { num, pctFmt } from "@/components/executive/parts";
 import { fmtBytes } from "@/components/executive/cloudflare";
 import {
@@ -106,9 +112,21 @@ function MonthlyStatsModal({ target, onClose }: { target: MonthlyTarget; onClose
 
   // `target` is rebuilt on every parent render: key effects on its content.
   const key = JSON.stringify(target);
+  const [polls, setPolls] = useState(0);
   useEffect(() => {
-    getIntegratorMonthly(JSON.parse(key)).then(setData).catch((e) => setError(extractError(e)));
+    let alive = true;
+    const load = (n: number) => getIntegratorMonthly(JSON.parse(key))
+      .then((r) => {
+        if (!alive) return;
+        setData(r); setError(""); setPolls(n);
+        if (r.syncing && n < MAX_POLLS) timer = setTimeout(() => load(n + 1), POLL_MS);
+      })
+      .catch((e) => { if (alive) setError(extractError(e)); });
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    load(0);
+    return () => { alive = false; clearTimeout(timer); };
   }, [key]);
+  const syncing = !!data?.syncing && polls < MAX_POLLS;
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") onClose(); };
     window.addEventListener("keydown", onKey);
@@ -137,8 +155,8 @@ function MonthlyStatsModal({ target, onClose }: { target: MonthlyTarget; onClose
             <p className={`text-xs ${muted} mt-1`}>
               {data
                 ? <>{data.month_label}: del {dm(data.from)} al {dm(data.to)}{data.partial ? " (mes en curso, hasta ahora)" : ""} · horario UTC
-                    {data.scope === "integrator" ? " · suma de todos sus clientes" : " · todos los integradores de este cliente"}</>
-                : "Juntando el tráfico del mes… la primera vez puede tardar unos segundos"}
+                    {target.clientId != null ? " · en este cliente" : " · suma de todos sus clientes"}</>
+                : "Cargando…"}
             </p>
           </div>
           <button type="button" onClick={onClose} className="text-gray-400 hover:text-gray-700 dark:hover:text-white text-xl leading-none" aria-label="Cerrar">×</button>
@@ -147,6 +165,15 @@ function MonthlyStatsModal({ target, onClose }: { target: MonthlyTarget; onClose
         <div className="p-5 overflow-y-auto flex-1 space-y-5">
           {error && <p className="text-sm text-down">No se pudieron calcular las estadísticas: {error}</p>}
           {!data && !error && <div className="h-48 rounded-xl bg-gray-100 dark:bg-navy-700/40 motion-safe:animate-pulse" aria-busy />}
+          {syncing && (
+            <p className="text-sm rounded-xl border border-blue-200 dark:border-blue-900 bg-blue-50 dark:bg-blue-950/40 px-3 py-2 text-blue-800 dark:text-blue-200" aria-live="polite">
+              <span className="inline-block h-2 w-2 rounded-full bg-blue-500 motion-safe:animate-pulse mr-2" />
+              Trayendo {data!.pending_days} {data!.pending_days === 1 ? "día" : "días"} desde Cloudflare… los números se actualizan solos.
+            </p>
+          )}
+          {data?.syncing && !syncing && (
+            <p className={`text-sm ${muted}`}>Algunos días no terminaron de cargarse; se reintentan en la próxima hora. Abajo está lo que ya hay.</p>
+          )}
           {data && !data.configured && <p className={`text-sm ${muted}`}>Cloudflare no está configurado, no hay tráfico para mostrar.</p>}
           {data && t && (
             <>
@@ -255,7 +282,7 @@ function MonthlyStatsModal({ target, onClose }: { target: MonthlyTarget; onClose
           <button type="button" onClick={() => data && downloadCsv(data)} disabled={!data} className="btn-secondary disabled:opacity-50">
             Descargar CSV
           </button>
-          <button type="button" onClick={send} disabled={!data || sending || !data.mail.configured} className="btn-primary disabled:opacity-50">
+          <button type="button" onClick={send} disabled={!data || sending || !data.mail.configured || data.syncing} className="btn-primary disabled:opacity-50">
             {sending ? "Enviando…" : `Enviar a ${data?.mail.to.join(", ") || "integradores"}`}
           </button>
         </div>

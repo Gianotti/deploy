@@ -5,7 +5,7 @@
 // - <IntegratorsCard clientId/>: card inside a client's Cloudflare detail (/executive).
 // Traffic comes from Cloudflare filtered by the integrators' IPs or User-Agents (GET /integrators/traffic).
 // - <PublicIntegrators clientId/>: same per-client monitor on /landing/[slug] (GET /public/integrators).
-// Both the landing section and each integrator in the admin monitor have "Enviar estadísticas del
+// Each integrator panel (landing: on that client; admin: all its clients) has "Enviar estadísticas del
 // monitoreo" (components/integratorMonthly.tsx): month-to-date stats, e-mailed to INTEGRATOR_REPORT_TO.
 
 import { Fragment, useCallback, useEffect, useMemo, useState } from "react";
@@ -231,7 +231,9 @@ function IntegratorPanel({ row, minutes, single, diagnose }: { row: IntegratorTr
           </p>
         </div>
         <div className="flex items-center gap-3">
-          {!single && <MonthlyStatsButton target={{ kind: "integrator", integratorId: row.id }} />}
+          {(!single || row.clients[0]) && (
+            <MonthlyStatsButton target={single ? { integratorId: row.id, clientId: row.clients[0].client_id } : { integratorId: row.id }} />
+          )}
           <Spark points={series} />
         </div>
       </div>
@@ -488,10 +490,7 @@ export function PublicIntegrators({ clientId }: { clientId: number }) {
           <h2 className="text-[17px] font-semibold text-ink">Integradores</h2>
           <p className="text-[13px] text-ink-2">Tráfico de terceros identificados por IP · se actualiza cada 2 min</p>
         </div>
-        <div className="flex flex-wrap items-center gap-3">
-          <MonthlyStatsButton target={{ kind: "client", clientId }} />
-          <Segmented label="Ventana" value={minutes} onChange={setMinutes} options={WINDOWS} />
-        </div>
+        <Segmented label="Ventana" value={minutes} onChange={setMinutes} options={WINDOWS} />
       </div>
       <TrafficBody live={live} minutes={minutes} single emptyHint={null} />
     </section>

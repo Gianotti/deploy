@@ -60,16 +60,18 @@ class IntegratorUserAgent(Base):
 
 
 class IntegratorTrafficDay(Base):
-    """One client's integrator traffic for one UTC day (Cloudflare only keeps a few days, so the
-    month-to-date report is built from these). `data` is JSON {integrator_id: compact_day()};
+    """One integrator's traffic on one client for one UTC day (Cloudflare only keeps a few days, so
+    the month-to-date report is built from these). `data` is JSON compact_day();
     `complete` = measured after the day ended; `error` = Cloudflare refused that day (e.g. older
     than the plan keeps); `sig` = how traffic was attributed (IPs/UAs/paths) when measured."""
     __tablename__ = "integrator_traffic_days"
-    __table_args__ = (UniqueConstraint("day", "client_id", name="uq_integrator_traffic_days_day_client"),)
+    __table_args__ = (UniqueConstraint("day", "client_id", "integrator_id",
+                                       name="uq_integrator_traffic_days_day_client_integrator"),)
 
     id = Column(Integer, primary_key=True, index=True)
     day = Column(Date, nullable=False, index=True)
     client_id = Column(Integer, ForeignKey("clients.id", ondelete="CASCADE"), nullable=False, index=True)
+    integrator_id = Column(Integer, ForeignKey("integrators.id", ondelete="CASCADE"), nullable=False, index=True)
     complete = Column(Boolean, nullable=False, default=False)
     truncated = Column(Boolean, nullable=False, default=False)
     error = Column(Text, nullable=True)

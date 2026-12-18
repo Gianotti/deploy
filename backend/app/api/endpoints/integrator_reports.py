@@ -1,13 +1,17 @@
 """Month-to-date integrator statistics ("Enviar estadísticas del monitoreo").
 
-Cloudflare keeps only a few days of per-request analytics, so each client's integrator traffic is
-stored per UTC day in integrator_traffic_days: the scheduler job `integrator_days` (hourly) and
-every report request fill the missing days (and refresh today). The math lives in the pure
-services/integrator_monthly.py; this module does the I/O and the e-mail.
+Cloudflare keeps only a few days of per-request analytics, so integrator traffic is stored per
+client × integrator × UTC day in integrator_traffic_days. Each (client, integrator) pair is
+fetched on its own (only that integrator's IPs/UAs/paths), so every query stays small.
+
+Report requests never wait for Cloudflare: they answer with what is stored and start a
+background sync of the missing days (`syncing` / `pending_days` in the response; the UI polls
+until it is done). The scheduler job `integrator_days` (hourly) keeps the month filled. The math
+lives in the pure services/integrator_monthly.py; this module does the I/O and the e-mail.
 
 - GET  /integrators/{id}/monthly       one integrator, summed over all its clients (auth)
 - POST /integrators/{id}/monthly/send  same, e-mailed to INTEGRATOR_REPORT_TO (auth)
-- /public/integrators/monthly[/send]?client_id=  one client, all its integrators (landing)
+- /public/integrators/monthly[/send]?client_id=&integrator_id=  one integrator on one client (landing)
 """
 import json
 import threading
@@ -32,17 +36,20 @@ from app.services.google_sso import split_list
 
 router = APIRouter(prefix="/integrators", tags=["integrators"])
 
-FETCH_WORKERS = 4                 # days asked to Cloudflare in parallel, per client
+FETCH_WORKERS = 3                 # days asked to Cloudflare in parallel, per (client, integrator)
 SEND_COOLDOWN_PUBLIC = 600        # s between e-mails of the same report from the public landing
 SEND_COOLDOWN_AUTH = 60
-_locks: dict[int, threading.Lock] = {}
+_locks: dict[tuple[int, int], threading.Lock] = {}
 _locks_guard = threading.Lock()
 _last_sent: dict[tuple, float] = {}
+# Background syncs started by report requests (at most 2 pairs at a time against Cloudflare).
+_bg = ThreadPoolExecutor(max_workers=2, thread_name_prefix="integrator-days")
+_inflight: set[tuple[int, int]] = set()
 
 
-def _lock(client_id: int) -> threading.Lock:
+def _lock(key: tuple[int, int]) -> threading.Lock:
     with _locks_guard:
-        return _locks.setdefault(client_id, threading.Lock())
+        return _locks.setdefault(key, threading.Lock())
 
 
 def _as_dicts(integrators: list[Integrator]) -> list[dict]:
@@ -61,24 +68,45 @@ def _day_bounds(d: date) -> tuple[datetime, datetime]:
     return start, start + timedelta(days=1)
 
 
-def sync_client(db: Session, creds: dict, c: Client, its: list[dict], days: list[date], now: datetime) -> None:
-    """Stores the missing / outdated days of `c` (every active integrator linked to it)."""
-    mine = [i for i in its if c.id in i["client_ids"]]
+def _sig(it: dict) -> str:
+    return monthly.signature({ip: it["id"] for ip in it["ips"]}, [(p, it["id"]) for p in it["user_agents"]],
+                             {it["id"]: it["consumes"]} if it["consumes"] else {})
+
+
+def _stored(db: Session, client_id: int, integrator_id: int, days: list[date]) -> dict[date, IntegratorTrafficDay]:
+    return {r.day: r for r in db.query(IntegratorTrafficDay).filter(
+        IntegratorTrafficDay.client_id == client_id, IntegratorTrafficDay.integrator_id == integrator_id,
+        IntegratorTrafficDay.day.in_(days))}
+
+
+def _todo(db: Session, c: Client, it: dict, days: list[date], now: datetime) -> list[date]:
+    """Days of the (client, integrator) pair still to ask Cloudflare ([] when it can't be measured)."""
+    if not monitored_hosts(c) or not (it["ips"] or it["user_agents"]):
+        return []
+    stored = _stored(db, c.id, it["id"], days)
+    return monthly.days_to_fetch(days, {d: {"complete": r.complete, "error": r.error, "sig": r.sig,
+                                            "updated_at": _aware(r.updated_at)} for d, r in stored.items()},
+                                 _sig(it), now)
+
+
+def sync_pair(db: Session, creds: dict, c: Client, it: dict, active: list[dict], days: list[date],
+              now: datetime) -> None:
+    """Stores the missing / outdated days of integrator `it` on client `c`. Cloudflare is asked
+    only for `it`'s IPs/UAs/paths; attribution still uses every active integrator of the client
+    (a registered IP wins over a User-Agent match)."""
+    hosts = monitored_hosts(c)
+    if not hosts or not (it["ips"] or it["user_agents"]):
+        return
+    mine = [i for i in active if c.id in i["client_ids"] and i["id"] != it["id"]] + [it]
     owner = {ip: i["id"] for i in mine for ip in i["ips"]}
     ua_owner = [(p, i["id"]) for i in mine for p in i["user_agents"]]
     path_owner = {i["id"]: i["consumes"] for i in mine if i["consumes"]}
-    cf_paths = sorted({p for i in mine for p in i["consumes"]}) if mine and all(i["consumes"] for i in mine) else None
-    hosts = monitored_hosts(c)
-    if not hosts or not (owner or ua_owner):
-        return
-    sig = monthly.signature(owner, ua_owner, path_owner)
-    with _lock(c.id):
-        stored = {r.day: r for r in db.query(IntegratorTrafficDay)
-                  .filter(IntegratorTrafficDay.client_id == c.id, IntegratorTrafficDay.day.in_(days))}
-        todo = monthly.days_to_fetch(days, {d: {"complete": r.complete, "error": r.error, "sig": r.sig,
-                                                "updated_at": _aware(r.updated_at)} for d, r in stored.items()}, sig, now)
+    sig = _sig(it)
+    with _lock((c.id, it["id"])):
+        todo = _todo(db, c, it, days, now)
         if not todo:
             return
+        stored = _stored(db, c.id, it["id"], todo)
 
         def fetch(d: date):
             start, end = _day_bounds(d)
@@ -87,8 +115,8 @@ def sync_client(db: Session, creds: dict, c: Client, its: list[dict], days: list
             for h in hosts:
                 try:
                     raw = cloudflare_service.get_integrator_range(
-                        creds["account_id"], creds["api_token"], h, sorted(owner), start, end,
-                        user_agents=sorted({p for p, _ in ua_owner}), paths=cf_paths)
+                        creds["account_id"], creds["api_token"], h, sorted(it["ips"]), start, end,
+                        user_agents=sorted(it["user_agents"]), paths=it["consumes"] or None)
                     if raw:
                         rows += raw["rows"]
                         truncated = truncated or raw["truncated"]
@@ -107,16 +135,17 @@ def sync_client(db: Session, creds: dict, c: Client, its: list[dict], days: list
             row = stored.get(d)
             complete = _day_bounds(d)[1] <= now
             if refused and not rows:
-                if row and not row.error and row.data != "{}":
+                if row and not row.error:
                     # Measured before (other setup or before the day ended) but no longer available: keep it.
                     row.complete, row.sig, row.updated_at = complete or row.complete, sig, now
                     continue
                 data, error = {}, "; ".join(refused)
             else:
                 summary = svc.summarize_zone({"paths": rows, "series": []}, owner, "datetime", [], ua_owner, path_owner)
-                data, error = {str(iid): monthly.compact_day(s) for iid, s in summary.items()}, None
+                entry = summary.get(it["id"])
+                data, error = (monthly.compact_day(entry) if entry else {}), None
             if not row:
-                row = IntegratorTrafficDay(day=d, client_id=c.id)
+                row = IntegratorTrafficDay(day=d, client_id=c.id, integrator_id=it["id"])
                 db.add(row)
             row.complete, row.truncated, row.error, row.sig = complete, truncated, error, sig
             row.data, row.updated_at = json.dumps(data), now
@@ -132,9 +161,40 @@ def _creds(db: Session) -> dict | None:
     return get_cf_creds(db)
 
 
+def _active(db: Session) -> list[dict]:
+    return _as_dicts(db.query(Integrator).filter(Integrator.active.is_(True)).order_by(Integrator.name).all())
+
+
+def _sync_in_background(client_id: int, integrator_id: int, days: list[date]) -> None:
+    from app.db.base import SessionLocal
+
+    db = SessionLocal()
+    try:
+        creds, c = _creds(db), db.get(Client, client_id)
+        active = _active(db)
+        it = next((i for i in active if i["id"] == integrator_id), None)
+        if creds and c and it:
+            sync_pair(db, creds, c, it, active, days, datetime.now(timezone.utc).replace(microsecond=0))
+    except Exception as e:  # noqa: BLE001
+        db.rollback()
+        print(f"[integrator days] client {client_id} integrator {integrator_id}: {e}")
+    finally:
+        db.close()
+        with _locks_guard:
+            _inflight.discard((client_id, integrator_id))
+
+
+def _start_sync(key: tuple[int, int], days: list[date]) -> None:
+    with _locks_guard:
+        if key in _inflight:
+            return
+        _inflight.add(key)
+    _bg.submit(_sync_in_background, key[0], key[1], days)
+
+
 def sync_job() -> None:
-    """Scheduler: keeps every linked client's current month (and the last days of the previous
-    one, so it ends complete) stored."""
+    """Scheduler: keeps every linked (client, integrator) pair's current month (and the last days
+    of the previous one, so it ends complete) stored."""
     from app.db.base import SessionLocal
 
     db = SessionLocal()
@@ -145,52 +205,60 @@ def sync_job() -> None:
         now = datetime.now(timezone.utc).replace(microsecond=0)
         today = now.date()
         days = sorted(set(monthly.month_days(today.replace(day=1), today)) | {today - timedelta(days=k) for k in (1, 2)})
-        its = _as_dicts(db.query(Integrator).filter(Integrator.active.is_(True)).all())
-        ids = {cid for i in its for cid in i["client_ids"]}
+        active = _active(db)
+        ids = {cid for i in active for cid in i["client_ids"]}
         for c in db.query(Client).filter(Client.id.in_(ids)).order_by(Client.name).all() if ids else []:
-            try:
-                sync_client(db, creds, c, its, days, now)
-            except Exception as e:  # noqa: BLE001
-                db.rollback()
-                print(f"[integrator days] {c.name}: {e}")
+            for it in active:
+                if c.id not in it["client_ids"]:
+                    continue
+                try:
+                    sync_pair(db, creds, c, it, active, days, now)
+                except Exception as e:  # noqa: BLE001
+                    db.rollback()
+                    print(f"[integrator days] {c.name} / {it['name']}: {e}")
     finally:
         db.close()
 
 
-def build_monthly(db: Session, *, client_id: int | None = None, integrator_id: int | None = None,
+def build_monthly(db: Session, integrator_id: int, *, client_id: int | None = None,
                   month: str | None = None) -> dict:
-    """Report for one client (all its active integrators) or one integrator (all its clients)."""
+    """Report for one integrator over all its clients, or only on `client_id`. Answers right away
+    with what is stored; missing days are fetched in the background (`syncing`)."""
     now = datetime.now(timezone.utc).replace(microsecond=0)
     try:
         first = monthly.parse_month(month, now.date())
     except ValueError as e:
         raise HTTPException(400, str(e))
-    active = _as_dicts(db.query(Integrator).filter(Integrator.active.is_(True)).order_by(Integrator.name).all())
+    model = db.get(Integrator, integrator_id)
+    if not model:
+        raise HTTPException(404, "Integrador no encontrado")
+    it = _as_dicts([model])[0]
+    clients = list(model.clients)
+    title = it["name"]
     if client_id is not None:
-        client = db.get(Client, client_id)
-        if not client:
-            raise HTTPException(404, "Cliente no encontrado")
-        scope, title, clients = "client", client.name, [client]
-        its = [{**i, "client_ids": [client.id]} for i in active if client.id in i["client_ids"]]
-    else:
-        it = db.get(Integrator, integrator_id)
-        if not it:
-            raise HTTPException(404, "Integrador no encontrado")
-        scope, title, clients = "integrator", it.name, list(it.clients)
-        its = _as_dicts([it])
+        clients = [c for c in clients if c.id == client_id]
+        if not clients:
+            raise HTTPException(404, "El integrador no está vinculado a ese cliente")
+        title = f"{it['name']} · {clients[0].name}"
     days = monthly.month_days(first, now.date())
     creds = _creds(db)
-    if creds and its:
-        # Stored data covers every active integrator of each client, so sync with all of them.
+    pending = 0
+    if creds and model.active:
         for c in clients:
-            sync_client(db, creds, c, active, days, now)
+            todo = _todo(db, c, it, days, now)
+            pending += len(todo)
+            if todo:
+                _start_sync((c.id, it["id"]), days)
     ids = [c.id for c in clients]
     rows = db.query(IntegratorTrafficDay).filter(
-        IntegratorTrafficDay.client_id.in_(ids), IntegratorTrafficDay.day >= days[0],
-        IntegratorTrafficDay.day <= days[-1]).all() if ids else []
-    stored = [{"day": r.day, "client_id": r.client_id, "error": r.error, "data": json.loads(r.data or "{}")} for r in rows]
-    report = monthly.build_report(stored, its, [{"id": c.id, "name": c.name} for c in clients], first, now, scope)
+        IntegratorTrafficDay.integrator_id == it["id"], IntegratorTrafficDay.client_id.in_(ids),
+        IntegratorTrafficDay.day >= days[0], IntegratorTrafficDay.day <= days[-1]).all() if ids else []
+    stored = [{"day": r.day, "client_id": r.client_id, "error": r.error,
+               "data": {str(it["id"]): json.loads(r.data or "{}")}} for r in rows]
+    report = monthly.build_report(stored, [{**it, "client_ids": ids}],
+                                  [{"id": c.id, "name": c.name} for c in clients], first, now, "integrator")
     return {**report, "title": title, "configured": bool(creds),
+            "syncing": pending > 0, "pending_days": pending,
             "truncated": any(r.truncated for r in rows),
             "mail": {"configured": mailer.configured(), "to": split_list(settings.INTEGRATOR_REPORT_TO)}}
 
@@ -199,6 +267,8 @@ def send_monthly(report: dict, key: tuple, cooldown: int) -> dict:
     to = report["mail"]["to"]
     if not report["mail"]["configured"] or not to:
         raise HTTPException(400, "El envío de correo no está configurado en el servidor (Postmark)")
+    if report["syncing"]:
+        raise HTTPException(409, "Todavía se están cargando días desde Cloudflare; probá en unos segundos")
     last = _last_sent.get(key)
     if last and time.time() - last < cooldown:
         wait = int(cooldown - (time.time() - last)) // 60 + 1
@@ -216,11 +286,11 @@ def send_monthly(report: dict, key: tuple, cooldown: int) -> dict:
 @router.get("/{integrator_id}/monthly")
 def integrator_monthly(integrator_id: int, month: str | None = Query(None), db: Session = Depends(get_db),
                        _=Depends(get_current_user)):
-    return build_monthly(db, integrator_id=integrator_id, month=month)
+    return build_monthly(db, integrator_id, month=month)
 
 
 @router.post("/{integrator_id}/monthly/send")
 def send_integrator_monthly(integrator_id: int, month: str | None = Query(None), db: Session = Depends(get_db),
                             _=Depends(get_current_user)):
-    report = build_monthly(db, integrator_id=integrator_id, month=month)
+    report = build_monthly(db, integrator_id, month=month)
     return send_monthly(report, ("integrator", integrator_id, report["month"]), SEND_COOLDOWN_AUTH)
