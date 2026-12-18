@@ -34,6 +34,12 @@ services:
       GOOGLE_ALLOWED_DOMAINS: ${GOOGLE_ALLOWED_DOMAINS:-avenida.com}
       GOOGLE_ADMIN_EMAILS: ${GOOGLE_ADMIN_EMAILS:-}
       GOOGLE_DEFAULT_ROLE: ${GOOGLE_DEFAULT_ROLE:-reader}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_FROM: ${SMTP_FROM:-}
+      INTEGRATOR_REPORT_TO: ${INTEGRATOR_REPORT_TO:-integradores@avenida.com}
     ports:
       # Solo localhost: desde afuera se entra por el dominio (Cloudflare Tunnel → NPM → frontend).
       - "${BIND_ADDR:-127.0.0.1}:${BACKEND_PORT:-8040}:8000"

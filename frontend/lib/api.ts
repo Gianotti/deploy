@@ -924,6 +924,42 @@ export async function getPublicIntegratorTraffic(minutes: number, clientId: numb
   return (await api.get<IntegratorTraffic>("/public/integrators", { params: { minutes, client_id: clientId } })).data;
 }
 
+// Month-to-date integrator statistics ("Enviar estadísticas del monitoreo"), built from stored days.
+export interface MonthlyNumbers {
+  requests: number; bytes: number; mb: number; cached: number; errors_4xx: number; errors_5xx: number;
+  error_rate: number; avg_per_day: number; avg_per_min: number; avg_bytes_per_request: number;
+  /** Days with stored data (today counts as measured but only by its elapsed fraction in averages). */
+  days_measured: number;
+  status_classes: Record<"2xx" | "3xx" | "4xx" | "5xx", number>;
+}
+export interface MonthlyRow extends MonthlyNumbers {
+  status_codes: { code: string; requests: number }[];
+  peak_day: { day: string; requests: number } | null;
+  daily: { day: string; requests: number; bytes: number; measured: boolean }[];
+  paths: { method: string; path: string; requests: number; bytes: number; errors_4xx: number; errors_5xx: number }[];
+}
+export interface IntegratorMonthly {
+  scope: "client" | "integrator"; title: string;
+  month: string; month_label: string; from: string; to: string; partial: boolean;
+  generated_at: string; timezone: string; days_in_period: number; unmeasured_days: string[];
+  client_errors: { client_id: number; client_name: string; days: number }[];
+  configured: boolean; truncated: boolean;
+  mail: { configured: boolean; to: string[] };
+  totals: MonthlyRow;
+  integrators: (MonthlyRow & { id: number; name: string; clients: (MonthlyNumbers & { client_id: number; client_name: string })[] })[];
+}
+export type MonthlyTarget = { kind: "client"; clientId: number } | { kind: "integrator"; integratorId: number };
+const monthlyUrl = (t: MonthlyTarget) =>
+  t.kind === "client" ? "/public/integrators/monthly" : `/integrators/${t.integratorId}/monthly`;
+const monthlyParams = (t: MonthlyTarget) => (t.kind === "client" ? { client_id: t.clientId } : {});
+export async function getIntegratorMonthly(t: MonthlyTarget): Promise<IntegratorMonthly> {
+  return (await api.get<IntegratorMonthly>(monthlyUrl(t), { params: monthlyParams(t) })).data;
+}
+/** E-mails the report to the server's fixed recipients (INTEGRATOR_REPORT_TO). */
+export async function sendIntegratorMonthly(t: MonthlyTarget): Promise<{ sent: boolean; to: string[]; report: IntegratorMonthly }> {
+  return (await api.post(`${monthlyUrl(t)}/send`, null, { params: monthlyParams(t) })).data;
+}
+
 export interface ExecDigestConfig {
   enabled: boolean;
   webhook_url: string | null;

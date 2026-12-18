@@ -1,5 +1,5 @@
 from fastapi import APIRouter
-from app.api.endpoints import auth, countries, clients, promotions, deploy_rules, deploy_windows, public, notifications, ga4, tracking, repositories, teams, cloudflare, executive, integrators
+from app.api.endpoints import auth, countries, clients, promotions, deploy_rules, deploy_windows, public, notifications, ga4, tracking, repositories, teams, cloudflare, executive, integrators, integrator_reports
 
 api_router = APIRouter()
 api_router.include_router(auth.router)
@@ -17,3 +17,4 @@ api_router.include_router(teams.router)
 api_router.include_router(cloudflare.router)
 api_router.include_router(executive.router)
 api_router.include_router(integrators.router)
+api_router.include_router(integrator_reports.router)

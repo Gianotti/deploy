@@ -5,12 +5,15 @@
 // - <IntegratorsCard clientId/>: card inside a client's Cloudflare detail (/executive).
 // Traffic comes from Cloudflare filtered by the integrators' IPs or User-Agents (GET /integrators/traffic).
 // - <PublicIntegrators clientId/>: same per-client monitor on /landing/[slug] (GET /public/integrators).
+// Both the landing section and each integrator in the admin monitor have "Enviar estadísticas del
+// monitoreo" (components/integratorMonthly.tsx): month-to-date stats, e-mailed to INTEGRATOR_REPORT_TO.
 
 import { Fragment, useCallback, useEffect, useMemo, useState } from "react";
 import { Segmented } from "@/components/executive/charts";
 import { num, pctFmt } from "@/components/executive/parts";
 import { fmtBytes } from "@/components/executive/cloudflare";
 import { useAuth } from "@/lib/auth";
+import { MonthlyStatsButton } from "@/components/integratorMonthly";
 import {
   createIntegrator, deleteIntegrator, extractError, getClients, getIntegratorCallers, getIntegrators, getIntegratorTraffic, getPublicIntegratorTraffic, updateIntegrator,
   type Integrator, type IntegratorCallers, type IntegratorInput, type IntegratorTraffic, type IntegratorTrafficRow,
@@ -227,7 +230,10 @@ function IntegratorPanel({ row, minutes, single, diagnose }: { row: IntegratorTr
             {ago(row.last_seen)}
           </p>
         </div>
-        <Spark points={series} />
+        <div className="flex items-center gap-3">
+          {!single && <MonthlyStatsButton target={{ kind: "integrator", integratorId: row.id }} />}
+          <Spark points={series} />
+        </div>
       </div>
 
       <dl className="grid grid-cols-2 sm:grid-cols-5 gap-4">
@@ -482,7 +488,10 @@ export function PublicIntegrators({ clientId }: { clientId: number }) {
           <h2 className="text-[17px] font-semibold text-ink">Integradores</h2>
           <p className="text-[13px] text-ink-2">Tráfico de terceros identificados por IP · se actualiza cada 2 min</p>
         </div>
-        <Segmented label="Ventana" value={minutes} onChange={setMinutes} options={WINDOWS} />
+        <div className="flex flex-wrap items-center gap-3">
+          <MonthlyStatsButton target={{ kind: "client", clientId }} />
+          <Segmented label="Ventana" value={minutes} onChange={setMinutes} options={WINDOWS} />
+        </div>
       </div>
       <TrafficBody live={live} minutes={minutes} single emptyHint={null} />
     </section>

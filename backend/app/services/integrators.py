@@ -177,7 +177,7 @@ def make_resolver(owner: dict[str, int], ua_owner: list[tuple[str, int]] | None 
 
 def _empty(iid: int) -> dict:
     return {"integrator_id": iid, "requests": 0, "bytes": 0, "cached": 0, "errors_4xx": 0, "errors_5xx": 0, "shared": 0,
-            "ips": {}, "agents": {}, "ua_raw": {}, "paths": {}, "series": {}}
+            "ips": {}, "agents": {}, "ua_raw": {}, "paths": {}, "series": {}, "status": {}}
 
 
 def _ranked(m: dict) -> list[tuple[str, int]]:
@@ -218,6 +218,8 @@ def summarize_zone(z: dict, owner: dict[str, int], bucket_dim: str, buckets: lis
         out[iid] = {
             "integrator_id": iid, "requests": e["requests"], "bytes": e["bytes"], "cached": e["cached"],
             "errors_4xx": e["errors_4xx"], "errors_5xx": e["errors_5xx"], "shared": e["shared"],
+            # Every status code (paths below are only the top ones).
+            "status": dict(sorted(e["status"].items(), key=lambda kv: -kv[1])),
             "ips": [{"ip": ip, "requests": n} for ip, n in _ranked(e["ips"])],
             "agents": [{"pattern": k, "requests": n} for k, n in _ranked(e["agents"])],
             "ua_raw": [{"user_agent": k, "requests": n} for k, n in _ranked(e["ua_raw"])[:TOP_DETECTED]],
@@ -262,10 +264,11 @@ def _add_path_row(e: dict, g: dict, d: dict, pattern: str | None, shared: bool) 
     p["errors_5xx"] += n if is_5xx else 0
     if status:
         p["status"][str(status)] = p["status"].get(str(status), 0) + n
+        e["status"][str(status)] = e["status"].get(str(status), 0) + n
 
 
 def _zero_client() -> dict:
-    return {"requests": 0, "bytes": 0, "cached": 0, "errors_4xx": 0, "errors_5xx": 0, "shared": 0,
+    return {"requests": 0, "bytes": 0, "cached": 0, "errors_4xx": 0, "errors_5xx": 0, "shared": 0, "status": {},
             "ips": [], "agents": [], "ua_raw": [], "paths": [], "series": [], "last_seen": None}
 
 

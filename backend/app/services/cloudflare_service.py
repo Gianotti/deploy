@@ -728,6 +728,21 @@ _INTEGRATOR_QUERY = """query($z:String!,$f:ZoneHttpRequestsAdaptiveGroupsFilter_
 _integrator_cache: dict[tuple, tuple[float, dict]] = {}
 
 
+def _integrator_filter(host: str, zone: dict, ips: list[str], uas: list[str], prefixes: list[str]) -> dict:
+    """Host + (IP OR User-Agent) [+ path prefixes] part of an integrator traffic filter."""
+    from app.services.integrators import path_like, ua_like
+
+    f: dict = {}
+    if host != zone["name"]:
+        f["clientRequestHTTPHost_in"] = [host, "www." + host]
+    who = ([{"clientIP_in": list(ips)}] if ips else []) + [{"userAgent_like": ua_like(p)} for p in uas]
+    conds = [who[0] if len(who) == 1 else {"OR": who}]
+    if prefixes:
+        where = [{"clientRequestPath_like": path_like(p)} for p in prefixes]
+        conds.append(where[0] if len(where) == 1 else {"OR": where})
+    return {**f, **(conds[0] if len(conds) == 1 else {"AND": conds})}
+
+
 def get_integrator_traffic(account_id: str, token: str, site_host: str, ips: list[str],
                            minutes: int, bucket_dim: str, user_agents: list[str] | None = None,
                            paths: list[str] | None = None, path_dim: bool = False) -> dict | None:
@@ -737,8 +752,6 @@ def get_integrator_traffic(account_id: str, token: str, site_host: str, ips: lis
     each integrator's own prefixes can be applied locally. None if the host has no zone. Cached
     (2 min for short windows, 5 min otherwise); the last good answer is returned (marked stale)
     when Cloudflare fails."""
-    from app.services.integrators import path_like, ua_like
-
     host = normalize_host(site_host)
     uas = sorted(set(user_agents or []))
     prefixes = sorted(set(paths or []))
@@ -752,14 +765,8 @@ def get_integrator_traffic(account_id: str, token: str, site_host: str, ips: lis
     cached = _integrator_cache.get(key)
     if cached and time.time() - cached[0] < ttl:
         return cached[1]
-    host_filter = None if host == zone["name"] else [host, "www." + host]
     now = datetime.now(timezone.utc).replace(microsecond=0)
-    who = ([{"clientIP_in": list(ips)}] if ips else []) + [{"userAgent_like": ua_like(p)} for p in uas]
-    conds = [who[0] if len(who) == 1 else {"OR": who}]
-    if prefixes:
-        where = [{"clientRequestPath_like": path_like(p)} for p in prefixes]
-        conds.append(where[0] if len(where) == 1 else {"OR": where})
-    f = {**_window(now, minutes, host_filter), **(conds[0] if len(conds) == 1 else {"AND": conds})}
+    f = {**_window(now, minutes, None), **_integrator_filter(host, zone, ips, uas, prefixes)}
     query = _INTEGRATOR_QUERY % {"b": bucket_dim, "p": " clientRequestPath" if path_dim else ""}
     try:
         d = _graphql(token, query, {"z": zone["id"], "f": f})
@@ -773,6 +780,56 @@ def get_integrator_traffic(account_id: str, token: str, site_host: str, ips: lis
         if cached:
             return {**cached[1], "stale": True}
         raise
+
+
+class CloudflareQueryError(RuntimeError):
+    """Cloudflare answered with GraphQL errors (e.g. the range is older than the plan keeps),
+    as opposed to a network failure. Asking again won't help."""
+
+
+RANGE_LIMIT = 10_000          # max rows Cloudflare returns per adaptive-groups query
+RANGE_MIN_SPLIT = timedelta(hours=1)
+_RANGE_QUERY = """query($z:String!,$f:ZoneHttpRequestsAdaptiveGroupsFilter_InputObject!){viewer{zones(filter:{zoneTag:$z}){
+  rows: httpRequestsAdaptiveGroups(limit:%d,orderBy:[count_DESC],filter:$f){
+   count sum{edgeResponseBytes} dimensions{clientIP userAgent clientRequestPath clientRequestHTTPMethodName edgeResponseStatus cacheStatus}
+  }
+}}}""" % RANGE_LIMIT
+
+
+def get_integrator_range(account_id: str, token: str, site_host: str, ips: list[str], start: datetime,
+                         end: datetime, user_agents: list[str] | None = None,
+                         paths: list[str] | None = None) -> dict | None:
+    """Like get_integrator_traffic() but for an explicit [start, end) range (e.g. one whole day)
+    and only the `paths`-style rows (as `rows`). A range that hits the row limit is split in
+    halves (down to 1 h) so totals stay complete; `truncated` says if even that wasn't enough.
+    Not cached (callers store the result). None if the host has no zone. Raises
+    CloudflareQueryError when Cloudflare rejects the query (range out of the plan's retention…)."""
+    host = normalize_host(site_host)
+    uas = sorted(set(user_agents or []))
+    prefixes = sorted(set(paths or []))
+    if not host or not (ips or uas):
+        return None
+    zone = resolve_zone(host, list_zones(account_id, token))
+    if not zone:
+        return None
+    base = _integrator_filter(host, zone, ips, uas, prefixes)
+    truncated = False
+
+    def run(a: datetime, b: datetime) -> list[dict]:
+        nonlocal truncated
+        d = _graphql(token, _RANGE_QUERY, {"z": zone["id"], "f": {**base, "datetime_geq": _iso(a), "datetime_lt": _iso(b)}})
+        if d.get("errors") or not d.get("data"):
+            raise CloudflareQueryError(f"Cloudflare GraphQL: {d.get('errors')}")
+        rows = d["data"]["viewer"]["zones"][0].get("rows") or []
+        if len(rows) < RANGE_LIMIT:
+            return rows
+        if b - a <= RANGE_MIN_SPLIT:
+            truncated = True
+            return rows
+        mid = a + (b - a) / 2
+        return run(a, mid) + run(mid, b)
+
+    return {"zone": zone["name"], "host": host, "rows": run(start, end), "truncated": truncated}
 
 
 def get_analytics(account_id: str, token: str, site_host: str) -> dict | None:

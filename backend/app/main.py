@@ -35,6 +35,12 @@ async def lifespan(app: FastAPI):
     scheduler.add_job(warm_cache, "interval", minutes=WARM_EVERY_MIN, id="executive_warm",
                       next_run_time=_dt.utcnow(), replace_existing=True)
 
+    # Tráfico diario de integradores (base del reporte mensual): cada hora, el primero a los 2 min
+    from datetime import timedelta as _td
+    from app.api.endpoints.integrator_reports import sync_job as integrator_sync_job
+    scheduler.add_job(integrator_sync_job, "cron", minute=7, id="integrator_days", replace_existing=True,
+                      max_instances=1, coalesce=True, next_run_time=_dt.utcnow() + _td(minutes=2))
+
     # Resumen semanal de negocio a Google Chat (config en IntegrationConfig "executive_digest")
     from app.api.endpoints.executive import load_digest_config
     from app.scheduler import rebuild_digest_job
