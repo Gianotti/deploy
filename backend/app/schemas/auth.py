@@ -15,6 +15,7 @@ class UserOut(BaseModel):
     full_name: str
     role: UserRole
     is_active: bool
+    avatar_url: str | None = None
 
     model_config = {"from_attributes": True}
 

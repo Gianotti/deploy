@@ -54,6 +54,7 @@ def google_login(payload: GoogleLoginRequest, db: Session = Depends(get_db)):
         db.add(user)
     elif role != current:
         user.role = UserRole(role)
+    user.avatar_url = google_sso.avatar_from(claims) or user.avatar_url
     db.commit()
     db.refresh(user)
     return Token(access_token=create_access_token({"sub": str(user.id), "role": user.role.value}))

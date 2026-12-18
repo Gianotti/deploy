@@ -4,26 +4,19 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useAuth } from "@/lib/auth";
 import { useTheme } from "@/lib/theme";
-
-const ALL_LINKS = [
-  { href: "/dashboard",  label: "🚦 Inicio",       roles: ["admin", "reader", "comercial"] },
-  { href: "/calendar",   label: "📅 Calendario",   roles: ["admin", "reader", "comercial"] },
-  { href: "/promotions", label: "🏷️ Promociones",  roles: ["admin", "reader", "comercial"] },
-  { href: "/executive",  label: "📈 Negocio",      roles: ["admin", "reader", "comercial"] },
-  { href: "/admin",      label: "⚙️ Admin",         roles: ["admin", "reader"] },
-] as const;
+import UserMenu, { linksFor } from "./UserMenu";
 
 export default function Navbar({ wide = false }: { wide?: boolean }) {
   const pathname = usePathname();
-  const { user, logout } = useAuth();
+  const { user } = useAuth();
   const { theme, toggle } = useTheme();
-  const links = ALL_LINKS.filter((l) => !user || (l.roles as readonly string[]).includes(user.role));
+  const links = linksFor(user?.role).map((l) => ({ href: l.href, label: `${l.icon} ${l.label}` }));
 
   return (
     <nav className="bg-white dark:bg-navy-800 border-b border-gray-200 dark:border-navy-700 sticky top-0 z-40">
       <div className={`${wide ? "max-w-screen-2xl sm:px-6" : "max-w-6xl"} mx-auto px-4 flex items-center justify-between h-16`}>
         <div className="flex items-center gap-6">
-          <span className="font-bold text-gray-900 dark:text-white text-lg">🚀 Deploy</span>
+          <Link href="/landing" className="font-bold text-gray-900 dark:text-white text-lg">🚀 Deploy</Link>
           <div className="hidden sm:flex gap-1">
             {links.map((l) => (
               <Link
@@ -52,32 +45,17 @@ export default function Navbar({ wide = false }: { wide?: boolean }) {
             {theme === "dark" ? "☀️" : "🌙"}
           </button>
 
-          {user && (
-            <>
-              <span className="text-gray-500 dark:text-gray-400 text-sm hidden sm:block">
-                {user.full_name}
-                <span className="ml-2 text-xs bg-gray-100 dark:bg-navy-700 text-gray-600 dark:text-gray-300 px-2 py-0.5 rounded-full">
-                  {user.role}
-                </span>
-              </span>
-              <button
-                onClick={logout}
-                className="text-sm text-gray-500 dark:text-gray-400 hover:text-accent transition px-3 py-1.5 rounded-lg hover:bg-gray-100 dark:hover:bg-navy-700"
-              >
-                Salir
-              </button>
-            </>
-          )}
+          <UserMenu />
         </div>
       </div>
 
       {/* Mobile bottom nav */}
-      <div className="sm:hidden flex border-t border-gray-200 dark:border-navy-700">
+      <div className="sm:hidden flex overflow-x-auto border-t border-gray-200 dark:border-navy-700">
         {links.map((l) => (
           <Link
             key={l.href}
             href={l.href}
-            className={`flex-1 py-3 text-center text-xs font-medium transition ${
+            className={`flex-1 min-w-[4.5rem] py-3 text-center text-xs font-medium whitespace-nowrap transition ${
               pathname.startsWith(l.href)
                 ? "text-accent"
                 : "text-gray-400 dark:text-gray-500"

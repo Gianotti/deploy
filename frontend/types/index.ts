@@ -39,6 +39,8 @@ export interface User {
   full_name: string;
   role: UserRole;
   is_active: boolean;
+  /** Google profile picture (set on Google login). */
+  avatar_url?: string | null;
 }
 
 export interface Country {

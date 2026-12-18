@@ -28,6 +28,12 @@ def check_claims(claims: dict, allowed_domains: list[str]) -> tuple[str, str]:
     return email, name
 
 
+def avatar_from(claims: dict) -> str | None:
+    """Google's `picture` claim when it is an https URL (shown as the user's avatar)."""
+    pic = claims.get("picture")
+    return pic if isinstance(pic, str) and pic.startswith("https://") and len(pic) <= 1000 else None
+
+
 def role_for(email: str, current: str | None, admin_emails: list[str], default: str) -> str:
     """Rol al ingresar: los emails de admin quedan admin; si no, se respeta el rol existente o el default."""
     if email in admin_emails:

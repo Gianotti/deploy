@@ -19,3 +19,4 @@ class User(Base):
     full_name = Column(String, nullable=False)
     role = Column(SAEnum(UserRole), default=UserRole.READER, nullable=False)
     is_active = Column(Boolean, default=True)
+    avatar_url = Column(String, nullable=True)   # Google profile picture, refreshed on each Google login

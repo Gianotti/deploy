@@ -7,6 +7,7 @@ import Link from "next/link";
 import type { ClientStatus } from "@/lib/api";
 import ClientAvatar from "@/components/ClientAvatar";
 import AppearanceControl from "@/components/AppearanceControl";
+import UserMenu from "@/components/UserMenu";
 
 export const REFRESH_SECS = 60;
 export const DAY_MIN = 24 * 60;
@@ -725,6 +726,7 @@ export function LandingHeader({ updatedAt, countdown, onRefresh }: { updatedAt: 
             <svg className="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden><polyline points="23 4 23 10 17 10" /><path d="M20.49 15a9 9 0 11-2.12-9.36L23 10" /></svg>
             <span className="sr-only sm:not-sr-only">Actualizar</span>
           </button>
+          <UserMenu />
         </div>
       </div>
     </header>

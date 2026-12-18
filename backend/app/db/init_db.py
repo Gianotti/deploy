@@ -51,6 +51,10 @@ def _patch_missing_columns() -> None:
                 conn.execute(text(ddl))
                 print(f"  → clients.{col} added")
 
+        if has_table("users") and "avatar_url" not in existing_cols("users"):
+            conn.execute(text("ALTER TABLE users ADD COLUMN avatar_url VARCHAR"))
+            print("  → users.avatar_url added")
+
         if has_table("team_notification_slots"):
             slot_cols = existing_cols("team_notification_slots")
             for col, ddl in [

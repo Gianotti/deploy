@@ -2,7 +2,7 @@
 
 import pytest
 
-from app.services.google_sso import check_claims, role_for, split_list
+from app.services.google_sso import avatar_from, check_claims, role_for, split_list
 
 DOMAINS = ["avenida.com"]
 
@@ -42,3 +42,10 @@ def test_roles():
     assert role_for("jefe@avenida.com", "reader", admins, "reader") == "admin"
     assert role_for("ana@avenida.com", None, admins, "reader") == "reader"
     assert role_for("ana@avenida.com", "comercial", admins, "reader") == "comercial"   # no se pisa un rol asignado
+
+
+def test_avatar_only_from_https_picture():
+    assert avatar_from({"picture": "https://lh3.googleusercontent.com/a/x=s96-c"}).startswith("https://lh3.")
+    assert avatar_from({"picture": "http://x/y.png"}) is None
+    assert avatar_from({"picture": "javascript:alert(1)"}) is None
+    assert avatar_from({}) is None
