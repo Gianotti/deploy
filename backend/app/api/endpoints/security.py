@@ -17,6 +17,8 @@ from __future__ import annotations
 
 import json
 import re
+
+import pytz
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
@@ -35,6 +37,7 @@ from app.services import cloudflare_service as cf
 from app.services import endpoint_security as es
 from app.services import security_anomalies as sa
 from app.services import security_posture as posture
+from app.services import security_report as srep
 from app.services.google_chat import send_to_webhook
 from app.services.security_exposure import PROBE_UA
 
@@ -63,6 +66,14 @@ class SecurityConfig(BaseModel):
     digest_weekday: int = 0          # 0 = Monday
     digest_time: str = "12:00"       # HH:MM UTC
     uses_php: bool = False           # False: any .php request is a probe
+    # Detailed intraday report ("Resumen diario"): every `report_every` min from start to end, local time
+    report_enabled: bool = False
+    report_start: str = "09:00"
+    report_end: str = "18:00"
+    report_every: int = 45
+    report_days: list[int] = [0, 1, 2, 3, 4]
+    report_tz: str = "America/Argentina/Buenos_Aires"
+    report_webhook: str = ""         # empty = the alerts webhook
 
 
 def load_config(db: Session) -> SecurityConfig:
@@ -90,9 +101,22 @@ def save_config(payload: SecurityConfig, db: Session = Depends(get_db)):
         raise HTTPException(422, "Severidad inválida")
     if not 0 <= payload.digest_weekday <= 6 or not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", payload.digest_time):
         raise HTTPException(422, "Día u hora del resumen inválidos (HH:MM UTC)")
+    hm = r"([01]\d|2[0-3]):[0-5]\d"
+    if not re.fullmatch(hm, payload.report_start) or not re.fullmatch(hm, payload.report_end) \
+            or payload.report_end < payload.report_start:
+        raise HTTPException(422, "Franja del resumen diario inválida (HH:MM, el fin después del inicio)")
+    if not srep.MIN_EVERY <= payload.report_every <= srep.MAX_EVERY:
+        raise HTTPException(422, f"El resumen diario va cada {srep.MIN_EVERY} a {srep.MAX_EVERY} minutos")
+    payload.report_days = sorted({d for d in payload.report_days if 0 <= d <= 6})
+    if payload.report_enabled and not payload.report_days:
+        raise HTTPException(422, "Elegí al menos un día para el resumen diario")
+    if payload.report_tz not in pytz.all_timezones_set:
+        raise HTTPException(422, "Zona horaria inválida")
     payload.webhook_url = payload.webhook_url.strip()
-    if payload.webhook_url and not payload.webhook_url.startswith("https://chat.googleapis.com/"):
-        raise HTTPException(422, "El webhook tiene que ser de Google Chat (https://chat.googleapis.com/…)")
+    payload.report_webhook = payload.report_webhook.strip()
+    for url in (payload.webhook_url, payload.report_webhook):
+        if url and not url.startswith("https://chat.googleapis.com/"):
+            raise HTTPException(422, "El webhook tiene que ser de Google Chat (https://chat.googleapis.com/…)")
     row = db.query(IntegrationConfig).filter(IntegrationConfig.key == CONFIG_KEY).first()
     if row:
         row.value = payload.model_dump_json()
@@ -664,5 +688,111 @@ def digest_test(db: Session = Depends(get_db)):
     if not cfg.webhook_url:
         raise HTTPException(400, "Configurá primero el webhook de Google Chat")
     if not send_to_webhook(cfg.webhook_url, build_digest(db)):
+        raise HTTPException(502, "Google Chat rechazó el mensaje")
+    return {"ok": True}
+
+
+# ── Detailed intraday report ("Resumen diario") ───────────────────────────────
+
+REPORT_STATE_KEY = "security_report_state"
+
+
+def build_report(db: Session, slot_local: datetime | None = None) -> str:
+    cfg = load_config(db)
+    tz = pytz.timezone(cfg.report_tz)
+    now_local = slot_local or datetime.now(timezone.utc).astimezone(tz)
+    since_local = srep.period_start(now_local.replace(second=0, microsecond=0), cfg.report_start, cfg.report_end,
+                                    cfg.report_every, cfg.report_days or list(range(7)))
+    since = since_local.astimezone(timezone.utc)
+    day_start = tz.localize(datetime(now_local.year, now_local.month, now_local.day)).astimezone(timezone.utc)
+    now = sa.now_utc()
+
+    watched = _watched(db)
+    labels = {w["key"]: w.get("label") or w["url"] for w in watched}
+    rows = db.query(SecurityIncident).filter(
+        (SecurityIncident.last_seen >= since) | (SecurityIncident.status != "resolved")).all()
+    incidents = [{"id": i.id, "endpoint_key": i.endpoint_key, "endpoint_label": sa.incident_label(i.endpoint_key, labels),
+                  "kind": i.kind, "severity": i.severity, "title": i.title, "status": i.status, "hits": i.hits,
+                  "first_seen": _as_utc(i.first_seen), "last_seen": _as_utc(i.last_seen),
+                  "resolved_at": _as_utc(i.resolved_at) if i.resolved_at else None,
+                  "evidence": json.loads(i.evidence or "{}")} for i in rows]
+    offenders_ = sa.repeat_offenders([i for i in incidents if i["last_seen"] >= day_start])
+
+    endpoints = []
+    for w in watched:
+        st = _state["endpoints"].get(w["key"]) or {}
+        expected = w.get("countries") or cfg.countries
+        hist = _history(db, w["key"], day_start - timedelta(days=8))
+        endpoints.append({"label": labels[w["key"]], "error": st.get("error"), "live": st.get("live"),
+                          "anomalies": st.get("anomalies") or [],
+                          "today": srep.day_so_far(hist, day_start, now, expected) if hist else None})
+
+    def kv(key: str, default):
+        row = db.query(IntegrationConfig).filter(IntegrationConfig.key == key).first()
+        try:
+            return json.loads(row.value) if row else default
+        except Exception:
+            return default
+    exposure = kv("security_exposure_state", {})
+    exposure["dns_recent"] = [l for l in kv("security_dns_log", []) if str(l.get("at", "")) >= since.isoformat()]
+
+    checked = _state.get("checked_at")
+    checked_local = datetime.fromisoformat(checked.replace("Z", "+00:00")).astimezone(tz) if checked else None
+    return srep.report_text(now_local=now_local, since_local=since_local, every=cfg.report_every, incidents=incidents,
+                            endpoints=endpoints, scanners=_state.get("scanners") or [], exposure=exposure,
+                            offenders=offenders_, checked_at_local=checked_local, check_error=_state.get("error"),
+                            base_url=cfg.base_url)
+
+
+def report_job() -> None:
+    """Ticks every minute; sends when a slot of the configured window comes up."""
+    db = SessionLocal()
+    try:
+        cfg = load_config(db)
+        url = cfg.report_webhook or cfg.webhook_url
+        if not cfg.report_enabled or not url:
+            return
+        now_local = datetime.now(timezone.utc).astimezone(pytz.timezone(cfg.report_tz))
+        row = db.query(IntegrationConfig).filter(IntegrationConfig.key == REPORT_STATE_KEY).first()
+        state = json.loads(row.value) if row else {}
+        slot = srep.due_slot(now_local, cfg.report_start, cfg.report_end, cfg.report_every, cfg.report_days, state.get("last_slot"))
+        if not slot:
+            return
+        # Mark it first: a slow or failing send must not repeat every minute
+        state.update(last_slot=slot, sent_at=sa.now_utc().isoformat())
+        if row:
+            row.value = json.dumps(state)
+        else:
+            db.add(IntegrationConfig(key=REPORT_STATE_KEY, value=json.dumps(state)))
+        db.commit()
+        slot_local = pytz.timezone(cfg.report_tz).localize(datetime.strptime(slot, "%Y-%m-%d %H:%M"))
+        ok = send_to_webhook(url, build_report(db, slot_local))
+        state["ok"] = bool(ok)
+        row = db.query(IntegrationConfig).filter(IntegrationConfig.key == REPORT_STATE_KEY).first()
+        row.value = json.dumps(state)
+        db.commit()
+    except Exception as e:
+        print(f"[security] daily report failed: {e}")
+    finally:
+        db.close()
+
+
+@router.get("/report/preview")
+def report_preview(db: Session = Depends(get_db)):
+    cfg = load_config(db)
+    tz = pytz.timezone(cfg.report_tz)
+    row = db.query(IntegrationConfig).filter(IntegrationConfig.key == REPORT_STATE_KEY).first()
+    return {"text": build_report(db), "slots": srep.report_slots(cfg.report_start, cfg.report_end, cfg.report_every),
+            "now_local": datetime.now(timezone.utc).astimezone(tz).strftime("%H:%M"),
+            "last": json.loads(row.value) if row else None}
+
+
+@router.post("/report/test")
+def report_test(db: Session = Depends(get_db)):
+    cfg = load_config(db)
+    url = cfg.report_webhook or cfg.webhook_url
+    if not url:
+        raise HTTPException(400, "Configurá primero un webhook de Google Chat")
+    if not send_to_webhook(url, build_report(db)):
         raise HTTPException(502, "Google Chat rechazó el mensaje")
     return {"ok": True}

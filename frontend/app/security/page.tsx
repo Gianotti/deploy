@@ -12,11 +12,11 @@ import { Sparkline } from "@/components/landing/parts";
 import {
   addSecurityAllow, addWatchedEndpoint, applyPostureRule, deleteSecurityAllow, deleteWatchedEndpoint, extractError,
   getSecurityAllow, getSecurityConfig, getSecurityExposure, runExposureCheck, getSecurityDigestPreview, getSecurityIncidents, getSecurityOffenders, getSecurityOverview,
-  getSecurityPosture, runSecurityCheck, saveSecurityConfig, testSecurityDigest, testSecurityNotify, updateSecurityIncident,
+  getSecurityPosture, getSecurityReportPreview, runSecurityCheck, testSecurityReport, saveSecurityConfig, testSecurityDigest, testSecurityNotify, updateSecurityIncident,
   updateSecurityWatched,
   type AllowType, type SecurityAllowRule, type SecurityAnomaly, type SecurityConfig, type SecurityEndpoint, type SecurityIncident,
   type ExposureCheck, type SecurityExposure,
-  type SecurityKind, type SecurityOffender, type SecurityOverview, type SecurityScan, type Severity, type ZonePosture,
+  type SecurityKind, type SecurityOffender, type SecurityReportPreview, type SecurityOverview, type SecurityScan, type Severity, type ZonePosture,
 } from "@/lib/api";
 
 type Tab = "anomalies" | "incidents" | "offenders" | "posture" | "exposure" | "investigate" | "config";
@@ -855,6 +855,7 @@ function ConfigTab({ endpoints, onChange, allowRules, onAllowChange }: {
   endpoints: SecurityEndpoint[]; onChange: () => void; allowRules: SecurityAllowRule[]; onAllowChange: () => void;
 }) {
   const [digest, setDigest] = useState("");
+  const [report, setReport] = useState<SecurityReportPreview | null>(null);
   const [cfg, setCfg] = useState<SecurityConfig | null>(null);
   const [countries, setCountries] = useState("");
   const [msg, setMsg] = useState<{ tone: "info" | "error"; text: string } | null>(null);
@@ -886,6 +887,22 @@ function ConfigTab({ endpoints, onChange, allowRules, onAllowChange }: {
     try { await testSecurityDigest(); setMsg({ tone: "info", text: "Resumen enviado a Google Chat." }); }
     catch (e) { setMsg({ tone: "error", text: extractError(e) }); }
   };
+  const previewReport = async () => {
+    try { setReport(await getSecurityReportPreview()); } catch (e) { setMsg({ tone: "error", text: extractError(e) }); }
+  };
+  const testReport = async () => {
+    try { await testSecurityReport(); setMsg({ tone: "info", text: "Resumen diario enviado a Google Chat." }); }
+    catch (e) { setMsg({ tone: "error", text: extractError(e) }); }
+  };
+  const toggleDay = (d: number) => setCfg({
+    ...cfg, report_days: cfg.report_days.includes(d) ? cfg.report_days.filter((x) => x !== d) : [...cfg.report_days, d].sort(),
+  });
+  const slotsPerDay = (() => {
+    const [h1, m1] = cfg.report_start.split(":").map(Number);
+    const [h2, m2] = cfg.report_end.split(":").map(Number);
+    const span = h2 * 60 + m2 - (h1 * 60 + m1);
+    return span >= 0 && cfg.report_every > 0 ? Math.floor(span / cfg.report_every) + 1 : 0;
+  })();
   const add = async () => {
     try {
       await addWatchedEndpoint(url, label || undefined, kind);
@@ -936,6 +953,77 @@ function ConfigTab({ endpoints, onChange, allowRules, onAllowChange }: {
         </div>
       </Card>
 
+      <Card title={<><h3 className="font-semibold text-gray-900 dark:text-white">Resumen diario</h3>
+        <p className="text-xs text-gray-500 dark:text-gray-400">
+          Reporte detallado cada N minutos dentro de una franja: incidentes nuevos, abiertos y resueltos del período; por cada URL vigilada
+          los últimos 15 min (pedidos, IPs, 4xx/5xx, scripts, países raros) y el acumulado de hoy contra lo habitual; escaneos por tipo
+          con CVE; exposición (certificados, archivos, DNS, correo, integradores) e IPs reincidentes. El primero del día cubre la noche
+          (y el lunes, el fin de semana).
+        </p></>}>
+        <label className="flex items-center gap-2 text-sm">
+          <input type="checkbox" checked={cfg.report_enabled} onChange={(e) => setCfg({ ...cfg, report_enabled: e.target.checked })} />
+          Enviar el resumen diario a Google Chat
+        </label>
+        <div className="grid gap-4 grid-cols-3 md:max-w-lg">
+          <div>
+            <label className="field-label">Desde</label>
+            <input type="time" className="field" value={cfg.report_start} onChange={(e) => setCfg({ ...cfg, report_start: e.target.value })} />
+          </div>
+          <div>
+            <label className="field-label">Hasta</label>
+            <input type="time" className="field" value={cfg.report_end} onChange={(e) => setCfg({ ...cfg, report_end: e.target.value })} />
+          </div>
+          <div>
+            <label className="field-label">Cada (min)</label>
+            <input type="number" min={15} max={720} step={5} className="field" value={cfg.report_every}
+                   onChange={(e) => setCfg({ ...cfg, report_every: Number(e.target.value) })} />
+          </div>
+        </div>
+        <div>
+          <label className="field-label">Días</label>
+          <div className="flex gap-1 flex-wrap">
+            {WEEKDAYS.map((d, i) => (
+              <button key={d} type="button" onClick={() => toggleDay(i)}
+                      className={`px-2.5 py-1 rounded-lg text-xs border ${cfg.report_days.includes(i)
+                        ? "bg-accent text-white border-accent" : "border-gray-200 dark:border-navy-700 text-gray-500"}`}>
+                {d.slice(0, 3)}
+              </button>
+            ))}
+          </div>
+        </div>
+        <div className="grid gap-4 md:grid-cols-2">
+          <div>
+            <label className="field-label">Zona horaria</label>
+            <select className="field" value={cfg.report_tz} onChange={(e) => setCfg({ ...cfg, report_tz: e.target.value })}>
+              {["America/Argentina/Buenos_Aires", "America/Bogota", "America/Panama", "America/New_York", "UTC"].map((z) =>
+                <option key={z} value={z}>{z.replace("America/", "").replace("Argentina/", "").replace("_", " ")}</option>)}
+            </select>
+          </div>
+          <div>
+            <label className="field-label">Webhook propio (opcional)</label>
+            <input className="field" value={cfg.report_webhook} onChange={(e) => setCfg({ ...cfg, report_webhook: e.target.value })}
+                   placeholder="Vacío = el mismo de las alertas" />
+          </div>
+        </div>
+        <p className="text-xs text-gray-500 dark:text-gray-400">
+          {slotsPerDay > 0 ? `${slotsPerDay} reportes por día, de ${cfg.report_start} a ${cfg.report_end}.` : "La franja no es válida."}
+          {slotsPerDay > 12 && " Son muchos: conviene un webhook a un espacio aparte para no tapar las alertas."}
+        </p>
+        <div className="flex gap-2 flex-wrap">
+          <button type="button" className="btn-primary" onClick={save}>Guardar</button>
+          <button type="button" className="btn-secondary" onClick={previewReport}>Vista previa</button>
+          <button type="button" className="btn-secondary" onClick={testReport} disabled={!cfg.webhook_url && !cfg.report_webhook}>Enviar ahora</button>
+        </div>
+        {report && (
+          <div className="space-y-2">
+            <p className="text-xs text-gray-500 dark:text-gray-400">
+              Horarios: {report.slots.join(" · ")}
+              {report.last?.last_slot && <> · último enviado {report.last.last_slot.slice(11)} ({report.last.last_slot.slice(0, 10)}){report.last.ok === false && " — Google Chat lo rechazó"}</>}
+            </p>
+            <pre className="text-xs bg-gray-50 dark:bg-navy-900 rounded-lg p-3 whitespace-pre-wrap">{report.text}</pre>
+          </div>
+        )}
+      </Card>
       <Card title={<><h3 className="font-semibold text-gray-900 dark:text-white">Resumen semanal</h3>
         <p className="text-xs text-gray-500 dark:text-gray-400">Al mismo webhook: incidentes de la semana, IPs reincidentes y puntaje de postura.</p></>}>
         <label className="flex items-center gap-2 text-sm">

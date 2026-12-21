@@ -650,6 +650,17 @@ export interface SecurityIncident {
 export interface SecurityConfig {
   enabled: boolean; countries: string[]; webhook_url: string; min_severity: Severity; base_url: string;
   digest_enabled: boolean; digest_weekday: number; digest_time: string; uses_php: boolean;
+  report_enabled: boolean; report_start: string; report_end: string; report_every: number; report_days: number[];
+  report_tz: string; report_webhook: string;
+}
+export interface SecurityReportPreview {
+  text: string; slots: string[]; now_local: string; last: { last_slot?: string; sent_at?: string; ok?: boolean } | null;
+}
+export async function getSecurityReportPreview(): Promise<SecurityReportPreview> {
+  return (await api.get<SecurityReportPreview>("/security/report/preview")).data;
+}
+export async function testSecurityReport(): Promise<void> {
+  await api.post("/security/report/test");
 }
 export interface PostureCheck { id: string; label: string; status: "ok" | "warn" | "fail" | "unknown"; detail: string; fix: string }
 export interface ZonePosture {

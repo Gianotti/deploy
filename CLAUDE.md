@@ -55,7 +55,7 @@ npm run build    # also the only type check — there is no lint/tsc script
 npm run start
 ```
 
-There is no linter or formatter configured for either backend or frontend. Backend tests cover only pure functions with no DB or network: the rules engine (`test_engine.py`), CMO metrics (`test_executive.py`), GA4 bot heuristics (`test_bot_detection.py`), GA4 access merging (`test_ga4_access.py`) Cloudflare IP/UA classification (`test_cloudflare_classify.py`) Cloudflare live analytics summaries (`test_cloudflare_analytics.py`), security anomalies/posture/exposure (`test_security_anomalies.py`, `test_security_posture.py`, `test_security_exposure.py`), integrator traffic (`test_integrators.py`) the integrator monthly report (`test_integrator_monthly.py`) and API keys (`test_api_keys.py`). Keep new logic in these modules I/O-free so it stays testable the same way.
+There is no linter or formatter configured for either backend or frontend. Backend tests cover only pure functions with no DB or network: the rules engine (`test_engine.py`), CMO metrics (`test_executive.py`), GA4 bot heuristics (`test_bot_detection.py`), GA4 access merging (`test_ga4_access.py`) Cloudflare IP/UA classification (`test_cloudflare_classify.py`) Cloudflare live analytics summaries (`test_cloudflare_analytics.py`), security anomalies/posture/exposure (`test_security_anomalies.py`, `test_security_posture.py`, `test_security_exposure.py`, `test_security_report.py`), integrator traffic (`test_integrators.py`) the integrator monthly report (`test_integrator_monthly.py`) and API keys (`test_api_keys.py`). Keep new logic in these modules I/O-free so it stays testable the same way.
 
 ### Docker (full stack)
 
@@ -152,6 +152,11 @@ Phase 2 additions:
   - Routes: `GET/POST/DELETE /security/allow`.
 - **Repeat offenders**: `repeat_offenders()` takes IPs from incident evidence that show up in ≥2 incidents or on ≥2 endpoints, served by `GET /security/offenders?days=`.
 - **Weekly digest**: the `security_config` fields `digest_enabled`, `digest_weekday` and `digest_time` (UTC) drive the scheduler job `security_digest` (`rebuild_security_digest_job()`, restored in `lifespan`, rebuilt on save). The text comes from `digest_text()`. Routes: `GET /security/digest/preview` and `POST /security/digest/test`.
+- **Daily report ("Resumen diario")**: detailed Google Chat report every `report_every` minutes (15–720) from `report_start` to `report_end` (local time in `report_tz`, default Buenos Aires) on `report_days`. These are `security_config` fields, and `report_webhook` is optional (empty = the alerts webhook).
+  - The 1-minute scheduler job `security_report` (`report_job()`) asks the pure `security_report.due_slot()` whether a slot has come up. A slot missed by more than 10 min is skipped. The last sent slot is stored in IntegrationConfig `security_report_state`, marked before sending so a failing send never repeats.
+  - `period_start()` makes the first slot of the day cover everything since the previous enabled day's last slot.
+  - `build_report()` gathers: incidents (new, still open, resolved in the period); per watched URL, the last 15 min from the in-memory `_state` plus `day_so_far()` (today's stored hours vs. the same span of the previous 7 days); scanner families/CVEs; the Exposición state; and today's repeat offenders. The text is rendered by `report_text()`.
+  - Routes: `GET /security/report/preview`, `POST /security/report/test`. Pure logic in `services/security_report.py`, tested in `test_security_report.py` (needs `pytz`).
 - **Apply rules**: `POST /security/posture/apply {zone_id, kind: geo|ratelimit, threshold}` (`security_posture.apply_rule()`). It only creates or PATCHes the rule whose description is `RULE_DESC[kind]` ("[Deploy WM] …") in the zone's entrypoint, and never replaces other rules. The token needs Zone WAF: Edit.
   - The geo rule (Managed Challenge) skips kind `api` endpoints, `cf.client.bot` and every registered integrator IP.
   - The rate limit is path-only (Free plan), 10 s period and 10 s timeout.
