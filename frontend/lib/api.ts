@@ -609,7 +609,9 @@ export async function getEndpointSecurity(url: string, minutes: number): Promise
 export type Severity = "low" | "medium" | "high";
 export interface SecurityAnomaly {
   kind: string; severity: Severity; title: string; detail: string;
-  evidence: { ips?: { ip: string; country?: string; requests?: number; distinct_ids?: number; peak_rpm?: number; label?: string | null; user_agent?: string; paths?: string[]; distinct_paths?: number }[]; [k: string]: unknown };
+  evidence: { ips?: { ip: string; country?: string; requests?: number; distinct_ids?: number; peak_rpm?: number; label?: string | null; user_agent?: string; paths?: string[]; distinct_paths?: number; mitigated?: number }[];
+    mitigated?: boolean; cf_mitigated_share?: number; original_severity?: Severity; [k: string]: unknown };
+  mitigated?: boolean;
 }
 export interface SecurityEndpoint extends WatchedEndpoint {
   custom_countries: boolean;
@@ -624,6 +626,8 @@ export interface SecurityEndpoint extends WatchedEndpoint {
     scripted_share: number; outside_share: number;
     countries: { country: string; requests: number; expected: boolean }[];
     plan: string | null; zone: string | null; waf_expression: string | null; allowed_requests?: number;
+    mitigated?: number | null; mitigated_share?: number | null; mitigated_actions?: Record<string, number> | null;
+    mitigation_mode?: "action" | "origin" | null;
   };
   baseline?: { samples: number; rpm: number | null; countries_seen: string[]; scripted_share: number | null; error_4xx_share: number | null };
   open_incidents: number;
@@ -636,11 +640,13 @@ export interface SecurityScan {
   families?: { id: string; label: string; about: string; requests: number; ips: number; paths: string[]; hints: string[] }[];
   block_rule?: string | null;
   anomaly: SecurityAnomaly | null;
+  mitigated?: number | null; mitigated_share?: number | null;
 }
 export interface SecurityOverview {
   configured: boolean; enabled: boolean; running: boolean; checked_at: string | null; error: string | null;
   every_minutes: number; window_minutes: number; countries: string[]; notifications: boolean;
   endpoints: SecurityEndpoint[]; scanners: SecurityScan[]; open_incidents: number; ack_incidents: number;
+  shielded_incidents?: number;
 }
 export interface SecurityIncident {
   id: number; endpoint_key: string; endpoint_label: string; kind: string; severity: Severity; title: string; detail: string;

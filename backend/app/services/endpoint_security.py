@@ -337,6 +337,95 @@ _SIBLINGS_QUERY = """query($z:String!,$f:ZoneHttpRequestsAdaptiveGroupsFilter_In
  }}}"""
 
 
+# ── Lo que Cloudflare ya frenó (bloqueo, desafío, rate limit) ─────────────────
+# `securityAction` dice qué hizo Cloudflare con cada request. Si el plan no lo expone, se usa
+# una aproximación: 403/429 en el borde sin respuesta del origen (el request nunca llegó al server).
+STOP_ACTIONS = {"block", "challenge", "jschallenge", "managedchallenge", "connectionclose", "forceconnectionclose",
+                "challengefailed", "jschallengefailed", "managedchallengefailed"}
+EDGE_STOP_STATUSES = {403, 429}
+ACTION_NAMES = {"block": "bloqueo", "challenge": "desafío", "jschallenge": "desafío JS", "managedchallenge": "desafío",
+                "connectionclose": "conexión cortada", "forceconnectionclose": "conexión cortada",
+                "challengefailed": "desafío fallido", "jschallengefailed": "desafío fallido",
+                "managedchallengefailed": "desafío fallido"}
+_MIT_DIMS = {
+    "action": "clientIP clientCountryName edgeResponseStatus securityAction securitySource",
+    "origin": "clientIP clientCountryName edgeResponseStatus originResponseStatus",
+}
+_MIT_QUERY = """query($z:String!,$f:ZoneHttpRequestsAdaptiveGroupsFilter_InputObject!,$n:uint64!){
+ viewer{zones(filter:{zoneTag:$z}){
+  rows: httpRequestsAdaptiveGroups(limit:$n,orderBy:[count_DESC],filter:$f){count dimensions{%s}}
+ }}}"""
+_PLAN_REFUSALS = ("securityaction", "securitysource", "originresponsestatus", "unknown field", "cannot query",
+                  "does not have access", "not authorized", "not allowed")
+_mit_unsupported: dict[str, set[str]] = {}   # zona → modos que el plan rechazó
+
+
+def _norm_action(a: str | None) -> str:
+    return (a or "").replace("_", "").replace(" ", "").lower()
+
+
+def is_mitigated(d: dict, mode: str) -> bool:
+    """¿Cloudflare frenó este grupo de requests? `d` = dimensions de una fila de `_MIT_QUERY`."""
+    if mode == "action":
+        return _norm_action(d.get("securityAction")) in STOP_ACTIONS
+    return (d.get("edgeResponseStatus") or 0) in EDGE_STOP_STATUSES and not d.get("originResponseStatus")
+
+
+def summarize_mitigation(rows: list[dict], mode: str) -> dict:
+    """Filas agrupadas por IP/país/status/(acción|status de origen) → cuánto frenó Cloudflare, por IP y país."""
+    out = {"mode": mode, "requests": 0, "mitigated": 0, "mitigated_4xx": 0, "share": 0.0,
+           "by_ip": {}, "by_country": {}, "actions": {}, "sources": {}}
+    for g in rows:
+        d, n = g["dimensions"], g["count"]
+        out["requests"] += n
+        if not is_mitigated(d, mode):
+            continue
+        out["mitigated"] += n
+        if 400 <= (d.get("edgeResponseStatus") or 0) < 500:
+            out["mitigated_4xx"] += n
+        ip, c = d.get("clientIP") or "", d.get("clientCountryName") or ""
+        out["by_ip"][ip] = out["by_ip"].get(ip, 0) + n
+        out["by_country"][c] = out["by_country"].get(c, 0) + n
+        act = ACTION_NAMES.get(_norm_action(d.get("securityAction")), "bloqueo/desafío") if mode == "action" \
+            else ("rate limit" if d.get("edgeResponseStatus") == 429 else "bloqueo/desafío")
+        out["actions"][act] = out["actions"].get(act, 0) + n
+        if d.get("securitySource"):
+            out["sources"][d["securitySource"]] = out["sources"].get(d["securitySource"], 0) + n
+    out["share"] = round(out["mitigated"] / out["requests"], 3) if out["requests"] else 0.0
+    return out
+
+
+def fetch_mitigation(token: str, zone_id: str, f: dict, limit: int = DETAIL_GROUPS) -> dict | None:
+    """Lo frenado por Cloudflare para el filtro `f`, o None si el plan no permite saberlo."""
+    bad = _mit_unsupported.setdefault(zone_id, set())
+    for mode, dims in _MIT_DIMS.items():
+        if mode in bad:
+            continue
+        try:
+            d = cf._graphql(token, _MIT_QUERY % dims, {"z": zone_id, "f": f, "n": limit})
+        except Exception:
+            return None            # error de red: se reintenta en la próxima revisión
+        if d.get("errors") or not d.get("data"):
+            text = json.dumps(d.get("errors")).lower()
+            if not any(w in text for w in _PLAN_REFUSALS):
+                return None        # transitorio (límite de consultas, timeout): no se descarta el modo
+            bad.add(mode)
+            continue
+        return summarize_mitigation(d["data"]["viewer"]["zones"][0]["rows"], mode)
+    return None
+
+
+def attach_mitigation(result: dict, mit: dict | None) -> dict:
+    """Agrega a cada IP de `top_ips` cuántos de sus requests frenó Cloudflare, y el resumen (sin el detalle por IP)."""
+    if mit is None:
+        result["mitigation"] = None
+        return result
+    for ip in result.get("top_ips") or []:
+        ip["mitigated"] = mit["by_ip"].get(ip["ip"], 0)
+    result["mitigation"] = {k: v for k, v in mit.items() if k != "by_ip"}
+    return result
+
+
 def _filter(host: str, like: str, start: datetime, end: datetime) -> dict:
     return {
         "datetime_geq": cf._iso(start),
@@ -430,11 +519,12 @@ def get_endpoint_security(account_id: str, token: str, url: str, minutes: int) -
             return None
 
     try:
-        with ThreadPoolExecutor(max_workers=4) as pool:
+        with ThreadPoolExecutor(max_workers=5) as pool:
             core_f = pool.submit(gql, _CORE_QUERY % {"bucket": bucket}, {})
             detail_f = pool.submit(run_detail)
             sample_f = pool.submit(run_sample)
             fw_f = pool.submit(_firewall, token, zone["id"], host, prefix, start, end)
+            mit_f = pool.submit(fetch_mitigation, token, zone["id"], f)
             d = core_f.result()
             if d.get("errors") or not d.get("data"):
                 raise RuntimeError(f"Cloudflare GraphQL: {json.dumps(d.get('errors'))[:300]}")
@@ -444,9 +534,10 @@ def get_endpoint_security(account_id: str, token: str, url: str, minutes: int) -
                 z[k] = (dz or {}).get(k, [])
             sample = sample_f.result()
             firewall = fw_f.result()
+            mitigation = mit_f.result()
 
         # ipStatus/ipUA/… se piden sobre todo el tráfico y se cruzan con las IPs en `analyze`
-        result = analyze(z, prefix, minutes, with_asn)
+        result = attach_mitigation(analyze(z, prefix, minutes, with_asn), mitigation)
         result.update({
             "zone": zone["name"],
             "plan": zone.get("plan"),

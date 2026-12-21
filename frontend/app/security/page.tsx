@@ -99,6 +99,14 @@ function SevBadge({ s }: { s: Severity }) {
   return <span className={`text-[11px] font-medium rounded-full border px-2 py-px ${SEV_STYLE[s]}`}>{SEV_LABEL[s]}</span>;
 }
 
+/** Cloudflare already blocked/challenged (almost) all of this traffic: not an alarm. */
+function ShieldBadge({ share }: { share?: number }) {
+  return <span title="Cloudflare ya bloquea o desafía este tráfico: no hace falta actuar"
+               className="text-[11px] font-medium rounded-full border px-2 py-px border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-800 dark:bg-emerald-900/30 dark:text-emerald-400 whitespace-nowrap">
+    🛡️ Frenado por Cloudflare{share != null ? ` ${Math.round(share * 100)}%` : ""}
+  </span>;
+}
+
 function Card({ title, right, children }: { title: React.ReactNode; right?: React.ReactNode; children: React.ReactNode }) {
   return (
     <section className="card p-5 space-y-4">
@@ -147,7 +155,8 @@ function IpList({ ips }: { ips: NonNullable<SecurityAnomaly["evidence"]["ips"]> 
               <td className="pr-3 text-right tabular-nums">{ip.requests != null ? n(ip.requests) : "—"}</td>
               <td className="pr-3 text-gray-500 dark:text-gray-400">
                 {[ip.distinct_ids ? `${ip.distinct_ids} IDs` : "", ip.peak_rpm ? `pico ${ip.peak_rpm}/min` : "",
-                  ip.paths?.length ? ip.paths.slice(0, 4).join(" · ") : "", (ip as { integrator?: string }).integrator
+                  ip.paths?.length ? ip.paths.slice(0, 4).join(" · ") : "",
+                  ip.mitigated && ip.requests ? `🛡️ frenado ${Math.round(Math.min(ip.mitigated / ip.requests, 1) * 100)}%` : "", (ip as { integrator?: string }).integrator
                     ? `UA de ${(ip as { integrator?: string }).integrator}` : "", ip.label || ip.user_agent?.slice(0, 60) || ""]
                   .filter(Boolean).join(" — ")}
               </td>
@@ -187,9 +196,9 @@ function AnomalyItem({ a }: { a: SecurityAnomaly }) {
   return (
     <li className="rounded-xl border border-gray-200 dark:border-navy-700 px-3 py-2.5">
       <div className="flex items-start gap-2">
-        <SevBadge s={a.severity} />
+        {a.mitigated ? <ShieldBadge share={a.evidence.cf_mitigated_share} /> : <SevBadge s={a.severity} />}
         <div className="min-w-0 flex-1">
-          <p className="text-sm font-medium text-gray-900 dark:text-white">{a.title}</p>
+          <p className={`text-sm font-medium ${a.mitigated ? "text-gray-500 dark:text-gray-400" : "text-gray-900 dark:text-white"}`}>{a.title}</p>
           <p className="text-xs text-gray-500 dark:text-gray-400">{a.detail}</p>
         </div>
         {(ips.length > 0 || uas.length > 0) && (
@@ -232,6 +241,16 @@ function EndpointCard({ e, windowMin }: { e: SecurityEndpoint; windowMin: number
             <Mini label="Errores 4xx" value={pct(l.error_4xx_share ?? 0)} alert={(l.error_4xx_share ?? 0) >= 0.5}
                   hint={l.suspicious_ips ? `${l.suspicious_ips} IP sospechosas` : undefined} />
           </div>
+          {l.mitigation_mode && (
+            <p className="text-xs text-gray-500 dark:text-gray-400">
+              {l.mitigated
+                ? <>🛡️ Cloudflare frenó {n(l.mitigated)} requests ({pct(l.mitigated_share ?? 0)})
+                    {l.mitigated_actions && Object.keys(l.mitigated_actions).length > 0 &&
+                      `: ${Object.entries(l.mitigated_actions).sort((a, b) => b[1] - a[1]).map(([k, v]) => `${k} ${n(v)}`).join(", ")}`}.</>
+                : "Cloudflare no frenó nada en esta ventana."}
+              {l.mitigation_mode === "origin" && " (Estimado: 403/429 que no llegaron al servidor; el plan no informa la acción exacta.)"}
+            </p>
+          )}
           {l.countries.length > 0 && (
             <div className="flex flex-wrap gap-1.5">
               {l.countries.slice(0, 12).map((c) => {
@@ -281,13 +300,14 @@ function ScanCard({ s }: { s: SecurityScan }) {
   return (
     <Card title={<><h3 className="font-semibold text-gray-900 dark:text-white">Escaneos en {s.host}</h3>
       <p className="text-xs text-gray-500 dark:text-gray-400">Pedidos a .env, .git, wp-admin, archivos .php y similares en todo el sitio</p></>}
-      right={s.anomaly && <SevBadge s={s.anomaly.severity} />}>
+      right={s.anomaly && (s.anomaly.mitigated ? <ShieldBadge share={s.anomaly.evidence.cf_mitigated_share} /> : <SevBadge s={s.anomaly.severity} />)}>
       {s.error ? <Notice tone="error">{s.error}</Notice>
         : !s.requests ? <p className="text-sm text-green-600 dark:text-green-400">Nadie anduvo buscando archivos sensibles.</p>
         : <>
             <p className="text-sm text-gray-600 dark:text-gray-300">
               {n(s.requests)} pedidos de sondeo desde {s.ips.length} IP{s.ips.length > 1 ? "s" : ""}.
               {s.anomaly ? " " + s.anomaly.title + "." : " Ninguna probó suficientes rutas como para ser un escáner."}
+              {s.mitigated_share != null && ` Cloudflare frenó el ${pct(s.mitigated_share)}.`}
             </p>
             {s.families && s.families.length > 0 && (
               <div className="grid gap-2 md:grid-cols-2">
@@ -384,7 +404,8 @@ function IncidentsTab({ onChange }: { onChange: () => void }) {
             {rows.map((i) => (
               <li key={i.id} className="card px-4 py-3">
                 <div className="flex items-start gap-3 flex-wrap">
-                  <SevBadge s={i.severity} />
+                  {i.evidence.mitigated && i.status !== "resolved"
+                    ? <ShieldBadge share={i.evidence.cf_mitigated_share} /> : <SevBadge s={i.severity} />}
                   <div className="min-w-0 flex-1">
                     <p className="text-sm font-medium text-gray-900 dark:text-white">
                       {i.title} {i.status === "ack" && <span className="text-xs text-gray-400 font-normal">· visto</span>}

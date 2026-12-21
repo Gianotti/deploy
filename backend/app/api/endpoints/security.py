@@ -261,7 +261,9 @@ def fetch_scan(creds: dict, host: str, end: datetime, uses_php: bool = False) ->
     d = cf._graphql(creds["api_token"], _SCAN_QUERY, {"z": zone["id"], "f": f})
     if d.get("errors") or not d.get("data"):
         raise RuntimeError(f"Cloudflare GraphQL: {json.dumps(d.get('errors'))[:300]}")
-    return sa.scanner_findings(d["data"]["viewer"]["zones"][0]["rows"], host, uses_php)
+    rows = d["data"]["viewer"]["zones"][0]["rows"]
+    mit = es.fetch_mitigation(creds["api_token"], zone["id"], f, 2000) if rows else None
+    return sa.scanner_findings(rows, host, uses_php, mit)
 
 
 # ── Checks ────────────────────────────────────────────────────────────────────
@@ -315,8 +317,11 @@ def _record(db: Session, cfg: SecurityConfig, key: str, label: str, anomaly: dic
             last.severity = anomaly["severity"]
             if last.status == "ack":
                 last.status = "open"
+        elif anomaly.get("mitigated"):        # Cloudflare is stopping it now: no longer an alarm
+            last.severity = anomaly["severity"]
     db.commit()
-    if decision in ("new", "escalate") and cfg.webhook_url and sa.should_notify(anomaly["severity"], cfg.min_severity):
+    if (decision in ("new", "escalate") and cfg.webhook_url and not anomaly.get("mitigated")
+            and sa.should_notify(anomaly["severity"], cfg.min_severity)):
         send_to_webhook(cfg.webhook_url, sa.chat_text(label, anomaly, decision == "escalate", cfg.base_url))
 
 
@@ -335,6 +340,10 @@ def _live_summary(live: dict, expected: list[str]) -> dict:
         "outside_share": round(outside / total, 3) if total else 0.0,
         "countries": countries[:15], "plan": live.get("plan"), "zone": live.get("zone"),
         "waf_expression": live.get("waf_expression"),
+        "mitigated": (live.get("mitigation") or {}).get("mitigated"),
+        "mitigated_share": (live.get("mitigation") or {}).get("share"),
+        "mitigated_actions": (live.get("mitigation") or {}).get("actions"),
+        "mitigation_mode": (live.get("mitigation") or {}).get("mode"),
     }
 
 
@@ -464,7 +473,9 @@ def overview(db: Session = Depends(get_db)):
         threading.Thread(target=run_checks, daemon=True).start()
         _state["running"] = True
     now = sa.now_utc()
-    open_rows = db.query(SecurityIncident).filter(SecurityIncident.status != "resolved").all()
+    all_open = db.query(SecurityIncident).filter(SecurityIncident.status != "resolved").all()
+    shielded = [i for i in all_open if json.loads(i.evidence or "{}").get("mitigated")]
+    open_rows = [i for i in all_open if i not in shielded]     # Cloudflare is already stopping the rest
     open_by_key: dict[str, list] = {}
     for i in open_rows:
         open_by_key.setdefault(i.endpoint_key, []).append(i)
@@ -490,6 +501,7 @@ def overview(db: Session = Depends(get_db)):
         "endpoints": endpoints, "scanners": _state["scanners"],
         "open_incidents": sum(1 for i in open_rows if i.status == "open"),
         "ack_incidents": sum(1 for i in open_rows if i.status == "ack"),
+        "shielded_incidents": len(shielded),
     }
 
 

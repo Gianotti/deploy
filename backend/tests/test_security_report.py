@@ -88,3 +88,21 @@ def test_report_text():
     quiet = sr.report_text(now_local=now, since_local=now - timedelta(days=3), every=45, incidents=[], endpoints=[],
                            scanners=[], exposure={}, offenders=[], checked_at_local=None, check_error="boom")
     assert "✅ *Sin incidentes abiertos*" in quiet and "La última revisión falló: boom" in quiet and "18/12" in quiet
+
+
+def test_report_separates_what_cloudflare_stops():
+    now = local(2026, 12, 21, 10, 30)
+    inc = dict(endpoint_key="k", endpoint_label="Login", hits=1, status="open", first_seen=now - timedelta(minutes=10),
+               last_seen=now, resolved_at=None)
+    incidents = [{**inc, "kind": "enumeration", "severity": "low", "title": "Enumeración", "evidence": {"mitigated": True}},
+                 {**inc, "kind": "geo", "severity": "medium", "title": "Países", "evidence": {}}]
+    endpoints = [{"label": "Login", "live": {"requests": 100, "rpm": 6, "unique_ips": 3, "error_4xx_share": 0.5,
+                                            "error_5xx_share": 0, "scripted_share": 0, "mitigated": 50, "mitigated_share": 0.5,
+                                            "mitigated_actions": {"bloqueo": 50}},
+                  "anomalies": [{"severity": "low", "title": "Enumeración", "mitigated": True}]}]
+    txt = sr.report_text(now_local=now, since_local=now - timedelta(minutes=45), every=45, incidents=incidents,
+                         endpoints=endpoints, scanners=[], exposure={}, offenders=[], checked_at_local=now,
+                         check_error=None)
+    assert "🟠 1 media" in txt and "baja" not in txt
+    assert "🛡️ Ya frenados por Cloudflare (1)" in txt and "Nuevos en el período (1)" in txt
+    assert "🛡️ Cloudflare frenó 50 (50%): bloqueo 50" in txt and "Enumeración (ya frenado)" in txt

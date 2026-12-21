@@ -115,8 +115,11 @@ def report_text(*, now_local: datetime, since_local: datetime, every: int, incid
     if check_error:
         lines.append(f"⚠️ La última revisión falló: {check_error[:160]}")
 
-    open_ = [i for i in incidents if i["status"] != "resolved"]
-    new = [i for i in incidents if i["first_seen"] >= since_utc]
+    def stopped(i: dict) -> bool:
+        return bool((i.get("evidence") or {}).get("mitigated"))
+    open_ = [i for i in incidents if i["status"] != "resolved" and not stopped(i)]
+    shielded = [i for i in incidents if i["status"] != "resolved" and stopped(i)]
+    new = [i for i in incidents if i["first_seen"] >= since_utc and not stopped(i)]
     resolved = [i for i in incidents if i["status"] == "resolved" and i.get("resolved_at") and i["resolved_at"] >= since_utc]
     lines.append("")
     if open_:
@@ -131,6 +134,9 @@ def report_text(*, now_local: datetime, since_local: datetime, every: int, incid
     if still:
         lines.append(f"*Siguen abiertos ({len(still)}):*")
         lines += [f"  {_inc_line(i)}" for i in sorted(still, key=lambda i: WORST_FIRST.index(i["severity"]))[:5]]
+    if shielded:
+        lines.append(f"🛡️ Ya frenados por Cloudflare ({len(shielded)}): "
+                     + ", ".join(sorted({KIND_NAMES.get(i['kind'], i['kind']) for i in shielded})[:4]) + " — no hace falta actuar")
     if resolved:
         lines.append(f"Resueltos en el período: {len(resolved)} ("
                      + ", ".join(sorted({KIND_NAMES.get(i['kind'], i['kind']) for i in resolved})[:4]) + ")")
@@ -147,6 +153,11 @@ def report_text(*, now_local: datetime, since_local: datetime, every: int, incid
             lines.append(f"  Últimos 15 min: {_n(lv.get('requests'))} pedidos ({lv.get('rpm', 0)}/min{peak}) · "
                          f"{_n(lv.get('unique_ips'))} IPs · 4xx {_pct(lv.get('error_4xx_share'))} · 5xx {_pct(lv.get('error_5xx_share'))} · "
                          f"scripts {_pct(lv.get('scripted_share'))}")
+            if lv.get("mitigated"):
+                lines.append(f"  🛡️ Cloudflare frenó {_n(lv['mitigated'])} ({_pct(lv.get('mitigated_share'))})"
+                             + (": " + ", ".join(f"{k} {_n(v)}" for k, v in sorted((lv.get("mitigated_actions") or {}).items(),
+                                                                                   key=lambda kv: -kv[1])[:3])
+                                if lv.get("mitigated_actions") else ""))
             odd = [c for c in lv.get("countries") or [] if not c.get("expected") and c["country"] not in UNKNOWN_COUNTRIES][:3]
             if odd:
                 lines.append(f"  Fuera de los países esperados: {_pct(lv.get('outside_share'))} ("
@@ -162,14 +173,17 @@ def report_text(*, now_local: datetime, since_local: datetime, every: int, incid
         if not e.get("error") and not lv and not (t and t["requests"]):
             lines.append("  Sin datos todavía")
         for a in (e.get("anomalies") or [])[:3]:
-            lines.append(f"  {SEV_ICON.get(a['severity'], '•')} {a['title']}")
+            lines.append(f"  🛡️ {a['title']} (ya frenado)" if a.get("mitigated")
+                         else f"  {SEV_ICON.get(a['severity'], '•')} {a['title']}")
 
     scans = [s for s in scanners if s.get("requests")]
     if scans:
         lines += ["", "*Escaneos (últimos 15 min)*"]
         for s in scans:
             fams = ", ".join(f"{f['label']} {_n(f['requests'])}" for f in (s.get("families") or [])[:4])
-            lines.append(f"• {s['host']}: {_n(s['requests'])} pedidos de {len(s.get('ips') or [])} IP(s)" + (f" — {fams}" if fams else ""))
+            cut = f" · 🛡️ frenados {_pct(s['mitigated_share'])}" if s.get("mitigated_share") else ""
+            lines.append(f"• {s['host']}: {_n(s['requests'])} pedidos de {len(s.get('ips') or [])} IP(s)"
+                         + (f" — {fams}" if fams else "") + cut)
             hints = sorted({h for f in s.get("families") or [] for h in f.get("hints") or []})
             if hints:
                 lines.append("  ⚠ " + "; ".join(hints[:3]))

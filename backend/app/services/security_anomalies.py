@@ -353,8 +353,9 @@ def detect_errors(live: dict, base: dict, kind: str) -> list[dict]:
     out = []
     total = live.get("requests") or 0
     status = live.get("status") or {}
+    mitigated_4xx = (live.get("mitigation") or {}).get("mitigated_4xx", 0)
     if total >= ERRORS_MIN_REQUESTS:
-        share = status.get("4xx", 0) / total
+        share = max(status.get("4xx", 0) - mitigated_4xx, 0) / total
         usual = base.get("error_4xx_share") or 0.0
         if share >= ERRORS_4XX_SHARE and share >= usual * 2:
             sev = "high" if kind == "login" else "medium"
@@ -434,7 +435,8 @@ def detect_spoofing(live: dict, integrators: list[dict], expected: list[str]) ->
 
 
 def _ip_brief(ip: dict) -> dict:
-    return {k: ip.get(k) for k in ("ip", "country", "requests", "distinct_ids", "peak_rpm", "label", "user_agent")}
+    return {k: ip.get(k) for k in ("ip", "country", "requests", "distinct_ids", "peak_rpm", "label", "user_agent", "mitigated")
+            if k != "mitigated" or ip.get("mitigated") is not None}
 
 
 def detect(live: dict, expected: list[str], base: dict, kind: str, window_minutes: int,
@@ -443,12 +445,77 @@ def detect(live: dict, expected: list[str], base: dict, kind: str, window_minute
     found = (detect_geo(live, expected, base) + detect_volume(live, base, window_minutes)
              + detect_ips(live, kind) + detect_automation(live, base, kind) + detect_errors(live, base, kind)
              + detect_new_uas(live, base) + detect_spoofing(live, integrators or [], expected))
-    return sorted(found, key=lambda a: -SEVERITIES.index(a["severity"]))
+    return sorted(mark_mitigated(found, live, window_minutes, base),
+                  key=lambda a: (bool(a.get("mitigated")), -SEVERITIES.index(a["severity"])))
 
 
-def scanner_findings(rows: list[dict], host: str = "", uses_php: bool = False) -> dict:
+# ── What Cloudflare already stopped ───────────────────────────────────────────
+MITIGATED_SHARE = 0.9       # an anomaly whose traffic Cloudflare stopped at least this much is not an alarm
+MITIGATED_NOTE = 0.2        # below MITIGATED_SHARE but above this, the detail says how much was stopped
+
+
+def _subject(a: dict, live: dict, window_minutes: int, base: dict) -> tuple[int, int] | None:
+    """(requests, stopped by Cloudflare) of the traffic that makes up the anomaly, or None if unknown."""
+    mit = live.get("mitigation")
+    if not mit:
+        return None
+    ev = a["evidence"]
+    ips = {ip["ip"]: ip for ip in live.get("top_ips") or []}
+    by_country = mit.get("by_country") or {}
+
+    def of_ips(addrs) -> tuple[int, int]:
+        rows = [ips[x] for x in addrs if x in ips]
+        return sum(r.get("requests") or 0 for r in rows), sum(r.get("mitigated") or 0 for r in rows)
+
+    kind = a["kind"]
+    if ev.get("ips") and all("mitigated" in i for i in ev["ips"]):      # scanner IPs carry their own count
+        return sum(i.get("requests") or 0 for i in ev["ips"]), sum(i["mitigated"] for i in ev["ips"])
+    if ev.get("ips"):
+        return of_ips(i["ip"] for i in ev["ips"])
+    if kind == "tor":
+        return ev.get("requests") or 0, by_country.get(TOR, 0)
+    if kind == "geo":
+        cs = ev.get("countries") or []
+        return sum(c["requests"] for c in cs), sum(by_country.get(c["country"], 0) for c in cs)
+    if kind == "automation":
+        return of_ips(ip["ip"] for ip in ips.values() if ip.get("kind") in ("script", "bot"))
+    if kind == "new_ua":
+        fams = {ua_family(u.get("user_agent") or "") for u in ev.get("user_agents") or []}
+        return of_ips(ip["ip"] for ip in ips.values() if ua_family(ip.get("user_agent") or "") in fams)
+    if kind == "volume":                 # the excess over the usual volume is what has to be stopped
+        total = live.get("requests") or 0
+        excess = total - (base.get("rpm") or 0) * window_minutes
+        return (round(excess), min(mit.get("mitigated", 0), round(excess))) if excess > 0 else None
+    return None
+
+
+def mark_mitigated(anomalies: list[dict], live: dict, window_minutes: int = 15, base: dict | None = None) -> list[dict]:
+    """Annotates each anomaly with how much of its traffic Cloudflare already stopped (block, challenge,
+    rate limit). At ≥ MITIGATED_SHARE it is marked `mitigated`, drops to low severity and is not notified:
+    it is already handled. The original severity is kept in the evidence."""
+    out = []
+    for a in anomalies:
+        sub = _subject(a, live, window_minutes, base or {})
+        if not sub or not sub[0]:
+            out.append(a)
+            continue
+        reqs, stopped = sub
+        share = round(min(stopped / reqs, 1.0), 3)
+        a = {**a, "evidence": {**a["evidence"], "cf_mitigated_share": share}}
+        if share >= MITIGATED_SHARE:
+            a["evidence"].update(mitigated=True, original_severity=a["severity"])
+            a.update(mitigated=True, severity="low",
+                     detail=a["detail"] + f" Cloudflare ya frenó el {_pct(share)} de este tráfico (bloqueo/desafío): no hace falta actuar.")
+        elif share >= MITIGATED_NOTE:
+            a["detail"] += f" Cloudflare ya frenó el {_pct(share)}; el resto pasó."
+        out.append(a)
+    return out
+
+
+def scanner_findings(rows: list[dict], host: str = "", uses_php: bool = False, mitigation: dict | None = None) -> dict:
     """Rows grouped by (clientIP, clientRequestPath, clientCountryName, userAgent) for the scanner
-    patterns → summary + anomaly (if any IP probed ≥ SCANNER_MIN_PATHS distinct paths)."""
+    patterns → summary + anomaly (if any IP probed ≥ SCANNER_MIN_PATHS distinct paths).
+    `mitigation` = endpoint_security.summarize_mitigation() of the same filter, when the plan allows it."""
     by_ip: dict[str, dict] = {}
     total = 0
     for g in rows:
@@ -465,6 +532,8 @@ def scanner_findings(rows: list[dict], host: str = "", uses_php: bool = False) -
         i["distinct_paths"] = len(i["hits"])
         i["families"] = sorted({scan_family(p) for p in i["hits"]})
         i["paths"] = sorted(i.pop("hits"))[:15]
+        if mitigation:
+            i["mitigated"] = min(mitigation["by_ip"].get(i["ip"], 0), i["requests"])
     scanners = [i for i in ips if i["distinct_paths"] >= SCANNER_MIN_PATHS]
     anomaly = None
     if scanners:
@@ -477,8 +546,11 @@ def scanner_findings(rows: list[dict], host: str = "", uses_php: bool = False) -
                            "Pedidos a archivos y paneles que no existen en el sitio: es el reconocimiento previo a un ataque."
                            + (f" Exploits conocidos: {'; '.join(hints[:4])}." if hints else ""),
                            ips=scanners[:20], requests=total, families=[f["id"] for f in families])
+        anomaly = mark_mitigated([anomaly], {"mitigation": mitigation})[0]
     block = block_expression(host, [f["id"] for f in families], uses_php) if host and families else None
-    return {"requests": total, "ips": ips[:50], "families": families, "block_rule": block, "anomaly": anomaly}
+    stopped = sum(i.get("mitigated") or 0 for i in ips) if mitigation else None
+    return {"requests": total, "ips": ips[:50], "families": families, "block_rule": block, "anomaly": anomaly,
+            "mitigated": stopped, "mitigated_share": round(stopped / total, 3) if stopped is not None and total else None}
 
 
 # ── Incidents ─────────────────────────────────────────────────────────────────
@@ -633,6 +705,9 @@ def digest_text(incidents: list[dict], offenders: list[dict], posture: list[dict
         for i in incidents:
             eps[i.get("endpoint_label") or i["endpoint_key"]] = eps.get(i.get("endpoint_label") or i["endpoint_key"], 0) + 1
         lines.append("Más afectados: " + ", ".join(f"{k} ({n})" for k, n in sorted(eps.items(), key=lambda kv: -kv[1])[:3]))
+        shielded = sum(1 for i in incidents if (i.get("evidence") or {}).get("mitigated"))
+        if shielded:
+            lines.append(f"🛡️ {shielded} de ellos ya los estaba frenando Cloudflare.")
     if offenders:
         lines.append("IPs reincidentes: " + ", ".join(f"{o['ip']} ({o['country'] or '?'}, {o['incidents']} inc.)" for o in offenders[:5]))
     for z in posture:

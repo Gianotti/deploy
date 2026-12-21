@@ -258,3 +258,96 @@ def test_scanner_patterns_php():
     assert "%.php%" in sa.scanner_patterns() and "%.php%" not in sa.scanner_patterns(uses_php=True)
     assert sa.scan_family("/foo/bar.php") == "php" and sa.scan_family("/HNAP1") == "devices"
     assert sa.block_expression("x.com", ["devices"]) is None
+
+
+# ── What Cloudflare already stopped ───────────────────────────────────────────
+
+from app.services import endpoint_security as es   # noqa: E402
+
+
+def mit(by_ip=None, by_country=None, mitigated=0, mitigated_4xx=0):
+    return {"mode": "action", "requests": 1000, "mitigated": mitigated, "mitigated_4xx": mitigated_4xx,
+            "share": mitigated / 1000, "by_ip": by_ip or {}, "by_country": by_country or {}, "actions": {}, "sources": {}}
+
+
+def test_summarize_mitigation_action_and_origin_modes():
+    rows = [g(90, clientIP="1.1.1.1", clientCountryName="CN", edgeResponseStatus=403, securityAction="block", securitySource="firewallCustom"),
+            g(10, clientIP="1.1.1.1", clientCountryName="CN", edgeResponseStatus=403, securityAction="managed_challenge", securitySource="botFight"),
+            g(5, clientIP="2.2.2.2", clientCountryName="AR", edgeResponseStatus=200, securityAction="managedChallengeInteractiveSolved"),
+            g(95, clientIP="3.3.3.3", clientCountryName="AR", edgeResponseStatus=200, securityAction="unknown")]
+    m = es.summarize_mitigation(rows, "action")
+    assert m["mitigated"] == 100 and m["mitigated_4xx"] == 100 and m["share"] == 0.5
+    assert m["by_ip"] == {"1.1.1.1": 100} and m["by_country"] == {"CN": 100}
+    assert m["actions"] == {"bloqueo": 90, "desafío": 10}
+    rows = [g(40, clientIP="1.1.1.1", clientCountryName="CN", edgeResponseStatus=429, originResponseStatus=0),
+            g(20, clientIP="2.2.2.2", clientCountryName="AR", edgeResponseStatus=403, originResponseStatus=403),   # the app's own 403
+            g(40, clientIP="3.3.3.3", clientCountryName="AR", edgeResponseStatus=200, originResponseStatus=0)]    # cache hit
+    m = es.summarize_mitigation(rows, "origin")
+    assert m["mitigated"] == 40 and m["actions"] == {"rate limit": 40}
+
+
+def test_attach_mitigation_to_top_ips():
+    r = es.attach_mitigation({"top_ips": [{"ip": "1.1.1.1"}, {"ip": "2.2.2.2"}]}, mit({"1.1.1.1": 7}))
+    assert [ip["mitigated"] for ip in r["top_ips"]] == [7, 0] and "by_ip" not in r["mitigation"]
+    assert es.attach_mitigation({"top_ips": []}, None)["mitigation"] is None
+
+
+def test_blocked_ips_are_not_an_alarm():
+    ips = [{"ip": "1.1.1.1", "requests": 500, "distinct_ids": 30, "peak_rpm": 40, "mitigated": 495},
+           {"ip": "2.2.2.2", "requests": 100, "distinct_ids": 1, "peak_rpm": 50, "mitigated": 10}]
+    l = live(600, top_ips=ips, mitigation=mit({"1.1.1.1": 495, "2.2.2.2": 10}, mitigated=505))
+    found = {a["kind"]: a for a in sa.detect(l, sa.DEFAULT_COUNTRIES, {}, "payments", 15)}
+    enum, rate = found["enumeration"], found["rate"]
+    assert enum["mitigated"] and enum["severity"] == "low" and enum["evidence"]["original_severity"] == "high"
+    assert "ya frenó el 99%" in enum["detail"]
+    assert not rate.get("mitigated") and rate["evidence"]["cf_mitigated_share"] == round(505 / 600, 3)
+    assert "el resto pasó" in rate["detail"]
+    out = sa.detect(l, sa.DEFAULT_COUNTRIES, {}, "payments", 15)
+    assert out[-1]["kind"] == "enumeration"       # stopped anomalies go last
+
+
+def test_geo_and_tor_by_country_and_unknown_plan():
+    l = live(1000, [{"country": "AR", "requests": 700}, {"country": "CN", "requests": 250}, {"country": "T1", "requests": 50}],
+             mitigation=mit(by_country={"CN": 250, "T1": 10}, mitigated=260))
+    found = {a["kind"]: a for a in sa.detect(l, sa.DEFAULT_COUNTRIES, {}, "public", 15)}
+    assert found["geo"]["mitigated"] and not found["tor"].get("mitigated")
+    del l["mitigation"]                            # plan doesn't tell: nothing changes
+    found = {a["kind"]: a for a in sa.detect(l, sa.DEFAULT_COUNTRIES, {}, "public", 15)}
+    assert not found["geo"].get("mitigated") and "cf_mitigated_share" not in found["geo"]["evidence"]
+
+
+def test_cloudflare_403s_do_not_count_as_failed_logins():
+    l = live(200, status={"2xx": 40, "4xx": 160}, mitigation=mit(mitigated=150, mitigated_4xx=150))
+    assert sa.detect_errors(l, {"error_4xx_share": 0.1}, "login") == []
+
+
+def test_volume_spike_stopped():
+    base = {"samples": 7, "rpm": 10.0}
+    l = live(15 * 100, mitigation=mit(mitigated=1300))       # 100/min vs 10/min usual; 1350 excess, 1300 stopped
+    (a,) = sa.mark_mitigated(sa.detect_volume(l, base, 15), l, 15, base)
+    assert a["mitigated"]
+
+
+def test_scanner_blocked():
+    rows = [g(3, clientIP="9.9.9.9", clientRequestPath=p, clientCountryName="CN", userAgent="zgrab")
+            for p in ("/.env", "/.git/config", "/wp-login.php", "/phpmyadmin/")]
+    out = sa.scanner_findings(rows, mitigation=mit({"9.9.9.9": 12}, mitigated=12))
+    assert out["anomaly"]["mitigated"] and out["mitigated_share"] == 1.0
+    assert not sa.scanner_findings(rows)["anomaly"].get("mitigated")
+
+
+def test_fetch_mitigation_falls_back_only_on_plan_refusal(monkeypatch):
+    calls = []
+
+    def fake(token, q, v):
+        calls.append("securityAction" in q)
+        if "securityAction" in q:
+            return {"errors": [{"message": "unknown field \"securityAction\""}]}
+        return {"data": {"viewer": {"zones": [{"rows": [g(5, clientIP="1.1.1.1", clientCountryName="CN",
+                                                          edgeResponseStatus=403, originResponseStatus=0)]}]}}}
+    monkeypatch.setattr(es.cf, "_graphql", fake)
+    es._mit_unsupported.clear()
+    assert es.fetch_mitigation("t", "z1", {})["mode"] == "origin"
+    assert es.fetch_mitigation("t", "z1", {})["mode"] == "origin" and calls == [True, False, False]
+    monkeypatch.setattr(es.cf, "_graphql", lambda *a: {"errors": [{"message": "rate limited"}]})
+    assert es.fetch_mitigation("t", "z2", {}) is None and es._mit_unsupported["z2"] == set()
