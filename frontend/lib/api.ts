@@ -518,7 +518,11 @@ export async function getCloudflareTraffic(clientId: number): Promise<Cloudflare
 }
 
 // Endpoint security (admin only: includes real users' IPs, never on /public)
-export interface WatchedEndpoint { key: string; url: string; label: string | null; host: string; path_prefix: string }
+export type SecurityKind = "login" | "payments" | "api" | "public";
+export interface WatchedEndpoint {
+  key: string; url: string; label: string | null; host: string; path_prefix: string;
+  kind?: SecurityKind; countries?: string[] | null;
+}
 
 export interface EndpointIp {
   ip: string;
@@ -589,8 +593,8 @@ export async function getWatchedEndpoints(): Promise<WatchedEndpoint[]> {
   return (await api.get<WatchedEndpoint[]>("/cloudflare/watched")).data;
 }
 
-export async function addWatchedEndpoint(url: string, label?: string): Promise<WatchedEndpoint[]> {
-  return (await api.post<WatchedEndpoint[]>("/cloudflare/watched", { url, label })).data;
+export async function addWatchedEndpoint(url: string, label?: string, kind?: SecurityKind): Promise<WatchedEndpoint[]> {
+  return (await api.post<WatchedEndpoint[]>("/cloudflare/watched", { url, label, kind })).data;
 }
 
 export async function deleteWatchedEndpoint(key: string): Promise<WatchedEndpoint[]> {
@@ -599,6 +603,82 @@ export async function deleteWatchedEndpoint(key: string): Promise<WatchedEndpoin
 
 export async function getEndpointSecurity(url: string, minutes: number): Promise<EndpointSecurity> {
   return (await api.get<EndpointSecurity>("/cloudflare/endpoint-security", { params: { url, minutes } })).data;
+}
+
+// Security (/security) — admin only: incidents and scans list end users' IPs
+export type Severity = "low" | "medium" | "high";
+export interface SecurityAnomaly {
+  kind: string; severity: Severity; title: string; detail: string;
+  evidence: { ips?: { ip: string; country?: string; requests?: number; distinct_ids?: number; peak_rpm?: number; label?: string | null; user_agent?: string; paths?: string[]; distinct_paths?: number }[]; [k: string]: unknown };
+}
+export interface SecurityEndpoint extends WatchedEndpoint {
+  custom_countries: boolean;
+  countries: string[];
+  checked_at?: string;
+  error?: string | null;
+  hours_error?: string | null;
+  anomalies?: SecurityAnomaly[];
+  live?: {
+    requests: number; rpm: number; rpm_peak: number | null; unique_ips: number | null; suspicious_ips: number | null;
+    status: Record<string, number> | null; error_4xx_share: number | null; error_5xx_share: number | null;
+    scripted_share: number; outside_share: number;
+    countries: { country: string; requests: number; expected: boolean }[];
+    plan: string | null; zone: string | null; waf_expression: string | null;
+  };
+  baseline?: { samples: number; rpm: number | null; countries_seen: string[]; scripted_share: number | null; error_4xx_share: number | null };
+  open_incidents: number;
+  worst: Severity | null;
+  history: { hour: string; requests: number; outside: number }[];
+}
+export interface SecurityScan {
+  host: string; requests: number; error?: string;
+  ips: { ip: string; country: string; user_agent: string; requests: number; paths: string[]; distinct_paths: number }[];
+  anomaly: SecurityAnomaly | null;
+}
+export interface SecurityOverview {
+  configured: boolean; enabled: boolean; running: boolean; checked_at: string | null; error: string | null;
+  every_minutes: number; window_minutes: number; countries: string[]; notifications: boolean;
+  endpoints: SecurityEndpoint[]; scanners: SecurityScan[]; open_incidents: number; ack_incidents: number;
+}
+export interface SecurityIncident {
+  id: number; endpoint_key: string; endpoint_label: string; kind: string; severity: Severity; title: string; detail: string;
+  evidence: SecurityAnomaly["evidence"]; status: "open" | "ack" | "resolved"; hits: number;
+  first_seen: string; last_seen: string; resolved_at: string | null; resolved_by: string | null;
+}
+export interface SecurityConfig { enabled: boolean; countries: string[]; webhook_url: string; min_severity: Severity; base_url: string }
+export interface PostureCheck { id: string; label: string; status: "ok" | "warn" | "fail" | "unknown"; detail: string; fix: string }
+export interface ZonePosture {
+  zone: string; plan: string | null; score: number | null; checks: PostureCheck[]; hosts: Record<string, string[]>;
+  suggested_rules: { kind: string; title: string; where: string; expression: string; note?: string }[];
+  errors: Record<string, string>;
+}
+
+export async function getSecurityOverview(): Promise<SecurityOverview> {
+  return (await api.get<SecurityOverview>("/security/overview")).data;
+}
+export async function runSecurityCheck(): Promise<void> {
+  await api.post("/security/check");
+}
+export async function getSecurityIncidents(status: "active" | "resolved" | "all" = "active"): Promise<SecurityIncident[]> {
+  return (await api.get<SecurityIncident[]>("/security/incidents", { params: { status } })).data;
+}
+export async function updateSecurityIncident(id: number, status: SecurityIncident["status"]): Promise<SecurityIncident> {
+  return (await api.patch<SecurityIncident>(`/security/incidents/${id}`, { status })).data;
+}
+export async function getSecurityPosture(refresh = false): Promise<ZonePosture[]> {
+  return (await api.get<ZonePosture[]>("/security/posture", { params: { refresh } })).data;
+}
+export async function getSecurityConfig(): Promise<SecurityConfig> {
+  return (await api.get<SecurityConfig>("/security/config")).data;
+}
+export async function saveSecurityConfig(data: SecurityConfig): Promise<SecurityConfig> {
+  return (await api.post<SecurityConfig>("/security/config", data)).data;
+}
+export async function testSecurityNotify(): Promise<void> {
+  await api.post("/security/config/test");
+}
+export async function updateSecurityWatched(data: { key: string; label: string | null; kind: SecurityKind; countries: string[] | null }): Promise<WatchedEndpoint[]> {
+  return (await api.put<WatchedEndpoint[]>("/security/watched", data)).data;
 }
 
 // Executive (CMO view) — auth required

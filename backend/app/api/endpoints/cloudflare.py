@@ -16,7 +16,7 @@ router = APIRouter(prefix="/cloudflare", tags=["cloudflare"])
 CF_CREDS_KEY = "cloudflare"
 WATCHED_KEY = "cloudflare_watched_endpoints"
 # Endpoint bajo ataque al momento de crear la feature; se precarga si no hay lista guardada.
-DEFAULT_WATCHED = [{"url": "https://api.secure.avenidamas.io/payments/intentioins/:publicId", "label": "Payments — intención de pago"}]
+DEFAULT_WATCHED = [{"url": "https://api.secure.avenidamas.io/payments/intentioins/:publicId", "label": "Payments — intención de pago", "kind": "payments"}]
 
 
 class CloudflareCredsIn(BaseModel):
@@ -102,6 +102,8 @@ def client_traffic(client_id: int, db: Session = Depends(get_db), _=Depends(get_
 class WatchedEndpointIn(BaseModel):
     url: str
     label: str | None = None
+    kind: str | None = None                 # login | payments | api | public
+    countries: list[str] | None = None      # None = the global default of /security
 
 
 def _watched(db: Session) -> list[dict]:
@@ -113,12 +115,15 @@ def _watched(db: Session) -> list[dict]:
             host, prefix = es.parse_endpoint(it["url"])
         except ValueError:
             continue
-        out.append({"key": es.endpoint_key(host, prefix), "url": it["url"], "label": it.get("label"), "host": host, "path_prefix": prefix})
+        out.append({"key": es.endpoint_key(host, prefix), "url": it["url"], "label": it.get("label"), "host": host, "path_prefix": prefix,
+                    # /security: sensitivity (login|payments|api|public) and expected countries (None = global default)
+                    "kind": it.get("kind") or "public", "countries": it.get("countries")})
     return out
 
 
 def _save_watched(db: Session, items: list[dict]) -> None:
-    value = json.dumps([{"url": i["url"], "label": i.get("label")} for i in items])
+    value = json.dumps([{"url": i["url"], "label": i.get("label"), "kind": i.get("kind") or "public", "countries": i.get("countries")}
+                        for i in items])
     cfg = db.query(IntegrationConfig).filter(IntegrationConfig.key == WATCHED_KEY).first()
     if cfg:
         cfg.value = value
@@ -142,7 +147,9 @@ def add_watched(payload: WatchedEndpointIn, db: Session = Depends(get_db)):
     key = es.endpoint_key(host, prefix)
     if any(i["key"] == key for i in items):
         raise HTTPException(400, "Ese endpoint ya está en la lista")
-    items.append({"url": payload.url.strip(), "label": (payload.label or "").strip() or None})
+    items.append({"url": payload.url.strip(), "label": (payload.label or "").strip() or None,
+                  "kind": payload.kind if payload.kind in ("login", "payments", "api", "public") else "public",
+                  "countries": payload.countries})
     _save_watched(db, items)
     return _watched(db)
 

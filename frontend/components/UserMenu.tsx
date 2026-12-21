@@ -18,6 +18,7 @@ export const NAV_LINKS: { href: string; label: string; icon: string; roles: User
   { href: "/calendar",   label: "Calendario",   icon: "📅", roles: ALL },
   { href: "/promotions", label: "Promociones",  icon: "🏷️", roles: ALL },
   { href: "/executive",  label: "Negocio",      icon: "📈", roles: ALL },
+  { href: "/security",   label: "Seguridad",    icon: "🛡️", roles: ["admin"] },
   { href: "/admin",      label: "Admin",        icon: "⚙️", roles: ["admin", "reader"] },
 ];
 

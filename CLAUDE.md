@@ -55,7 +55,7 @@ npm run build    # also the only type check — there is no lint/tsc script
 npm run start
 ```
 
-There is no linter or formatter configured for either backend or frontend. Backend tests cover only pure functions with no DB or network: the rules engine (`test_engine.py`), CMO metrics (`test_executive.py`), GA4 bot heuristics (`test_bot_detection.py`), GA4 access merging (`test_ga4_access.py`) Cloudflare IP/UA classification (`test_cloudflare_classify.py`) Cloudflare live analytics summaries (`test_cloudflare_analytics.py`), integrator traffic (`test_integrators.py`) the integrator monthly report (`test_integrator_monthly.py`) and API keys (`test_api_keys.py`). Keep new logic in these modules I/O-free so it stays testable the same way.
+There is no linter or formatter configured for either backend or frontend. Backend tests cover only pure functions with no DB or network: the rules engine (`test_engine.py`), CMO metrics (`test_executive.py`), GA4 bot heuristics (`test_bot_detection.py`), GA4 access merging (`test_ga4_access.py`) Cloudflare IP/UA classification (`test_cloudflare_classify.py`) Cloudflare live analytics summaries (`test_cloudflare_analytics.py`), security anomalies/posture (`test_security_anomalies.py`, `test_security_posture.py`), integrator traffic (`test_integrators.py`) the integrator monthly report (`test_integrator_monthly.py`) and API keys (`test_api_keys.py`). Keep new logic in these modules I/O-free so it stays testable the same way.
 
 ### Docker (full stack)
 
@@ -139,6 +139,8 @@ Credentials (`account_id` + `api_token`) live in `IntegrationConfig` under key `
 
 **Endpoint security** (`services/endpoint_security.py`, admin-only routes `/cloudflare/watched` and `/cloudflare/endpoint-security`, UI in `components/admin/EndpointSecurity.tsx` inside the admin Cloudflare tab): per-endpoint attack metrics for a host + path prefix (e.g. `/payments/intentions/:publicId`) — every IP that hit it (up to `MAX_IPS`, searchable + CSV) with per-IP rate, user agents, distinct `publicId`s (enumeration) and 4xx share, plus a user-agent breakdown, firewall events and a suggested WAF expression. Unlike the bot view it returns **all** IPs including residential, so it must stay admin-only and never reach `/public/*`. Watched URLs persist in `IntegrationConfig` key `cloudflare_watched_endpoints`. `parse_endpoint`/`analyze`/`analyze_firewall` are pure and tested in `test_endpoint_security.py`.
 
+**Security section** (`/security`, admin only; router `api/endpoints/security.py`, UI `app/security/page.tsx`): anomaly detection on the same watched URLs (`cloudflare_watched_endpoints`, which now also carry `kind` = login|payments|api|public, tuning thresholds, and optional per-URL `countries`). The plan is Free (no ASN/firewall, short retention), so the scheduler job `security_checks` (`run_checks()`, every 10 min) stores each endpoint's traffic per UTC hour in `security_endpoint_hours` (migration `017_add_security`; only missing hours are fetched, kept 35 days) as the baseline, analyses the last 15 min with `endpoint_security.get_endpoint_security()`, and queries every watched host for scanner probes (`SCANNER_PATTERNS`: .env, .git, wp-login…). The pure detectors in `services/security_anomalies.py` (tested in `test_security_anomalies.py`) flag Tor (`T1`), countries outside the expected list (default AR, CO, PA, US in IntegrationConfig `security_config`), volume vs. the same hour of day, ID enumeration, per-IP bursts, scripted clients, 4xx (credential stuffing on login) and 5xx. Anomalies become `security_incidents`, deduplicated by endpoint + kind (`merge_decision()`: a repeat within 2 h updates, a higher severity escalates; 6 h unseen auto-resolves) and new/escalated ones go to the Google Chat webhook of `security_config` when ≥ `min_severity`. "Postura" (`services/security_posture.py`, `evaluate()` pure, tested in `test_security_posture.py`) reads each zone's settings, Bot Fight Mode and the rate-limit/custom-rule entrypoints over REST (token needs Zone Settings:Read, Zone WAF:Read, Bot Management:Read; what it can't read shows as "unknown" and isn't scored) and suggests copyable WAF expressions (geo Managed Challenge + rate limit). Like endpoint security, it lists residential IPs: never expose it under `/public/*`.
+
 `services/bot_detection.py` is a pure scoring heuristic over GA4 realtime data (no IP/UA available there): each signal adds weight, total ≥4 → `likely`, ≥2 → `possible`. Cloudflare's non-search bot share is one extra signal. Below `MIN_USERS`/`CF_MIN_REQUESTS` signals are ignored as noise. GA4 users with unknown country (`(not set)`/`ZZ`) don't count as foreign traffic.
 
 GA4 results are also cached per property in `ga4_service` and stale data is returned on any error (needed to stay within quota). Keep that behavior if you touch the service.
@@ -176,6 +178,7 @@ Frontend: JWT stored in a cookie (`access_token`, 1-day expiry) via `js-cookie`.
 | `/calendar` | Month grid with color-coded days + detail panel; PDF export is client-side (`@react-pdf/renderer`, `utils/exportCalendarPDF.tsx`) |
 | `/promotions` | List + create form (create/delete for admin + comercial) |
 | `/admin` | Tabbed admin panel: Countries, Clients, Deploy Rules, Notifications (Google Chat), GA4, Cloudflare, Repositories, Teams, Integrators, API Keys |
+| `/security` | Admin only: anomalies on watched URLs, incidents, Cloudflare posture, endpoint investigator, config |
 | `/executive` | CMO view (any logged-in role): 7-day business KPIs, per-client table, promo lift, upcoming promos. `/executive/[slug]` is the per-client detail |
 | `/landing` | Status page (login required like every page), auto-refreshing from `/public/status` |
 | `/landing/[slug]` | Per-client public detail page; slug comes from `clientSlug()` in `components/landing/parts.tsx` (accent-stripped kebab name, falling back to the id) |
@@ -201,6 +204,7 @@ Integrator (consumes = path prefixes) → IntegratorIP (single IPs, unique acros
 Integrator ←→ Client (many-to-many via integrator_clients; traffic is only looked up on linked clients)
 IntegratorTrafficDay (client × integrator × UTC day) — stored integrator traffic for the monthly report
 ApiKey — programmatic access (hash only), acts with its role
+SecurityEndpointHour (endpoint key × UTC hour, baseline) · SecurityIncident (endpoint key + kind)
 IntegrationConfig (key/value store) — GA4 service account JSON, Cloudflare creds, ecosystem_peak_today
 NotificationConfig (singleton row) — Google Chat webhook + up to 3 daily notification times
 ```

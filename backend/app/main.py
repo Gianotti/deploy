@@ -41,6 +41,12 @@ async def lifespan(app: FastAPI):
     scheduler.add_job(integrator_sync_job, "cron", minute=7, id="integrator_days", replace_existing=True,
                       max_instances=1, coalesce=True, next_run_time=_dt.utcnow() + _td(minutes=2))
 
+    # /security: anomalías de los endpoints vigilados cada 10 min (el primero al minuto)
+    from app.api.endpoints.security import CHECK_EVERY_MIN, check_job as security_check_job
+    scheduler.add_job(security_check_job, "interval", minutes=CHECK_EVERY_MIN, id="security_checks",
+                      replace_existing=True, max_instances=1, coalesce=True,
+                      next_run_time=_dt.utcnow() + _td(minutes=1))
+
     # Envío programado del reporte mensual de integradores (IntegrationConfig "integrator_report_schedule")
     from app.api.endpoints.integrator_reports import load_schedule
     from app.scheduler import rebuild_integrator_report_job

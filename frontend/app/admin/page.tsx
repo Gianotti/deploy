@@ -1246,6 +1246,11 @@ function CloudflareTab() {
         </div>
       </div>
 
+      {status?.configured && user?.role === "admin" && (
+        <a href="/security" className="block rounded-xl border border-gray-200 dark:border-navy-700 px-5 py-3 text-sm text-gray-600 dark:text-gray-300 hover:border-accent transition">
+          🛡️ Anomalías, incidentes y postura de estas URLs en <span className="text-accent font-medium">Seguridad →</span>
+        </a>
+      )}
       {status?.configured && user?.role === "admin" && <EndpointSecurity />}
     </div>
   );

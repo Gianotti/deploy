@@ -1,0 +1,563 @@
+"use client";
+
+/**
+ * /security (admin only): anomalies on the watched endpoints (checked every 10 min by the backend),
+ * incidents, Cloudflare posture per zone, the live endpoint investigator and the config.
+ * Payloads include end users' IPs: never reuse these components on /landing or /public.
+ */
+import { useCallback, useEffect, useMemo, useState } from "react";
+import AuthGuard from "@/components/AuthGuard";
+import EndpointSecurity from "@/components/admin/EndpointSecurity";
+import { Sparkline } from "@/components/landing/parts";
+import {
+  addWatchedEndpoint, deleteWatchedEndpoint, extractError, getSecurityConfig, getSecurityIncidents, getSecurityOverview,
+  getSecurityPosture, runSecurityCheck, saveSecurityConfig, testSecurityNotify, updateSecurityIncident, updateSecurityWatched,
+  type SecurityAnomaly, type SecurityConfig, type SecurityEndpoint, type SecurityIncident, type SecurityKind,
+  type SecurityOverview, type SecurityScan, type Severity, type ZonePosture,
+} from "@/lib/api";
+
+type Tab = "anomalies" | "incidents" | "posture" | "investigate" | "config";
+const TABS: { id: Tab; label: string }[] = [
+  { id: "anomalies", label: "Anomalías" }, { id: "incidents", label: "Incidentes" }, { id: "posture", label: "Postura" },
+  { id: "investigate", label: "Investigar" }, { id: "config", label: "Configuración" },
+];
+const KIND_LABEL: Record<SecurityKind, string> = { login: "Login", payments: "Pagos", api: "API", public: "Público" };
+const KIND_HINT: Record<SecurityKind, string> = {
+  login: "Umbral bajo de ráfagas; muchos 4xx = posible prueba de contraseñas.",
+  payments: "Sensible: enumeración de IDs y ráfagas moderadas.",
+  api: "Llamado por integradores: no alerta por clientes automatizados.",
+  public: "Página para personas: alerta si la usan scripts.",
+};
+const SEV_STYLE: Record<Severity, string> = {
+  high: "bg-red-50 text-red-600 border-red-200 dark:bg-red-900/30 dark:text-red-400 dark:border-red-800",
+  medium: "bg-orange-50 text-orange-600 border-orange-200 dark:bg-orange-900/30 dark:text-orange-300 dark:border-orange-800",
+  low: "bg-yellow-50 text-yellow-700 border-yellow-200 dark:bg-yellow-900/30 dark:text-yellow-400 dark:border-yellow-800",
+};
+const SEV_LABEL: Record<Severity, string> = { high: "Alta", medium: "Media", low: "Baja" };
+const CHECK_STYLE = {
+  ok: "text-green-600 dark:text-green-400", warn: "text-orange-500", fail: "text-red-500", unknown: "text-gray-400",
+};
+const CHECK_ICON = { ok: "✓", warn: "!", fail: "✕", unknown: "?" };
+
+const n = (v: number) => v.toLocaleString("es-AR");
+const pct = (v: number) => `${(v * 100).toLocaleString("es-AR", { maximumFractionDigits: 1 })}%`;
+const when = (iso: string) => new Date(iso).toLocaleString("es-AR", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
+
+let regionNames: Intl.DisplayNames | null = null;
+function countryName(code: string) {
+  if (code === "T1") return "Tor";
+  if (!code || code === "XX") return "Desconocido";
+  try {
+    regionNames ??= new Intl.DisplayNames(["es"], { type: "region" });
+    return regionNames.of(code) ?? code;
+  } catch { return code; }
+}
+function flag(code: string) {
+  if (code === "T1") return "🧅";
+  if (!/^[A-Z]{2}$/.test(code) || code === "XX") return "🏳️";
+  return String.fromCodePoint(0x1f1e6 + code.charCodeAt(0) - 65, 0x1f1e6 + code.charCodeAt(1) - 65);
+}
+
+function SevBadge({ s }: { s: Severity }) {
+  return <span className={`text-[11px] font-medium rounded-full border px-2 py-px ${SEV_STYLE[s]}`}>{SEV_LABEL[s]}</span>;
+}
+
+function Card({ title, right, children }: { title: React.ReactNode; right?: React.ReactNode; children: React.ReactNode }) {
+  return (
+    <section className="card p-5 space-y-4">
+      <div className="flex items-start justify-between gap-3 flex-wrap">
+        <div className="min-w-0">{title}</div>
+        {right}
+      </div>
+      {children}
+    </section>
+  );
+}
+
+function Notice({ tone = "info", children }: { tone?: "info" | "warn" | "error"; children: React.ReactNode }) {
+  const style = {
+    info: "bg-gray-50 dark:bg-navy-700/50 border-gray-200 dark:border-navy-700 text-gray-600 dark:text-gray-300",
+    warn: "bg-yellow-50 dark:bg-yellow-900/30 border-yellow-200 dark:border-yellow-800 text-yellow-700 dark:text-yellow-400",
+    error: "bg-red-50 dark:bg-red-900/30 border-red-200 dark:border-red-800 text-red-600 dark:text-red-400",
+  }[tone];
+  return <div className={`rounded-xl border px-4 py-3 text-sm ${style}`}>{children}</div>;
+}
+
+function Copy({ text }: { text: string }) {
+  const [done, setDone] = useState(false);
+  return (
+    <button type="button" className="btn-secondary !py-1 !px-2.5 text-xs shrink-0"
+            onClick={() => { navigator.clipboard?.writeText(text).then(() => { setDone(true); setTimeout(() => setDone(false), 1500); }); }}>
+      {done ? "Copiado" : "Copiar"}
+    </button>
+  );
+}
+
+function IpList({ ips }: { ips: NonNullable<SecurityAnomaly["evidence"]["ips"]> }) {
+  if (!ips.length) return null;
+  return (
+    <div className="overflow-x-auto">
+      <table className="w-full text-xs">
+        <thead className="text-gray-400 text-left">
+          <tr><th className="py-1 pr-3 font-medium">IP</th><th className="pr-3 font-medium">País</th>
+            <th className="pr-3 font-medium text-right">Req.</th><th className="pr-3 font-medium">Detalle</th></tr>
+        </thead>
+        <tbody>
+          {ips.slice(0, 10).map((ip) => (
+            <tr key={ip.ip} className="border-t border-gray-100 dark:border-navy-700 align-top">
+              <td className="py-1 pr-3 font-mono whitespace-nowrap">{ip.ip}</td>
+              <td className="pr-3 whitespace-nowrap">{ip.country ? `${flag(ip.country)} ${ip.country}` : "—"}</td>
+              <td className="pr-3 text-right tabular-nums">{ip.requests != null ? n(ip.requests) : "—"}</td>
+              <td className="pr-3 text-gray-500 dark:text-gray-400">
+                {[ip.distinct_ids ? `${ip.distinct_ids} IDs` : "", ip.peak_rpm ? `pico ${ip.peak_rpm}/min` : "",
+                  ip.paths?.length ? ip.paths.slice(0, 4).join(" · ") : "", ip.label || ip.user_agent?.slice(0, 60) || ""]
+                  .filter(Boolean).join(" — ")}
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+function AnomalyItem({ a }: { a: SecurityAnomaly }) {
+  const [open, setOpen] = useState(false);
+  const ips = a.evidence.ips ?? [];
+  return (
+    <li className="rounded-xl border border-gray-200 dark:border-navy-700 px-3 py-2.5">
+      <div className="flex items-start gap-2">
+        <SevBadge s={a.severity} />
+        <div className="min-w-0 flex-1">
+          <p className="text-sm font-medium text-gray-900 dark:text-white">{a.title}</p>
+          <p className="text-xs text-gray-500 dark:text-gray-400">{a.detail}</p>
+        </div>
+        {ips.length > 0 && (
+          <button type="button" onClick={() => setOpen((o) => !o)} className="text-xs text-accent shrink-0">
+            {open ? "Ocultar" : `${ips.length} IP${ips.length > 1 ? "s" : ""}`}
+          </button>
+        )}
+      </div>
+      {open && <div className="mt-2"><IpList ips={ips} /></div>}
+    </li>
+  );
+}
+
+function EndpointCard({ e, windowMin }: { e: SecurityEndpoint; windowMin: number }) {
+  const l = e.live;
+  const expected = new Set(e.countries);
+  return (
+    <Card
+      title={
+        <>
+          <div className="flex items-center gap-2 flex-wrap">
+            <h3 className="font-semibold text-gray-900 dark:text-white">{e.label || e.path_prefix}</h3>
+            <span className="text-[11px] rounded-full bg-gray-100 dark:bg-navy-700 px-2 py-px text-gray-600 dark:text-gray-300">{KIND_LABEL[e.kind ?? "public"]}</span>
+            {e.worst && <SevBadge s={e.worst} />}
+          </div>
+          <p className="text-xs font-mono text-gray-500 dark:text-gray-400 truncate">{e.host}{e.path_prefix}*</p>
+        </>
+      }
+      right={e.checked_at && <span className="text-xs text-gray-400">Revisado {when(e.checked_at)}</span>}
+    >
+      {e.error && <Notice tone="error">{e.error}</Notice>}
+      {!e.checked_at && !e.error && <p className="text-sm text-gray-400">Todavía no se revisó.</p>}
+      {l && (
+        <>
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+            <Mini label={`Req. últimos ${windowMin} min`} value={n(l.requests)}
+                  hint={e.baseline?.rpm != null ? `${l.rpm}/min · habitual ${e.baseline.rpm}/min` : `${l.rpm}/min · sin historia aún`} />
+            <Mini label="Fuera de países esperados" value={pct(l.outside_share)} alert={l.outside_share >= 0.05} />
+            <Mini label="Scripts / bots" value={pct(l.scripted_share)} alert={l.scripted_share >= 0.3 && e.kind !== "api"} />
+            <Mini label="Errores 4xx" value={pct(l.error_4xx_share ?? 0)} alert={(l.error_4xx_share ?? 0) >= 0.5}
+                  hint={l.suspicious_ips ? `${l.suspicious_ips} IP sospechosas` : undefined} />
+          </div>
+          {l.countries.length > 0 && (
+            <div className="flex flex-wrap gap-1.5">
+              {l.countries.slice(0, 12).map((c) => {
+                const odd = !expected.has(c.country) && c.country !== "XX";
+                return (
+                  <span key={c.country} title={countryName(c.country)}
+                        className={`text-xs rounded-full border px-2 py-0.5 tabular-nums ${odd
+                          ? "border-red-200 bg-red-50 text-red-600 dark:border-red-800 dark:bg-red-900/30 dark:text-red-400"
+                          : "border-gray-200 dark:border-navy-700 text-gray-600 dark:text-gray-300"}`}>
+                    {flag(c.country)} {c.country} {n(c.requests)}{odd && " · inesperado"}
+                  </span>
+                );
+              })}
+            </div>
+          )}
+        </>
+      )}
+      {e.history.length > 1 && (
+        <div>
+          <p className="text-xs text-gray-400 mb-1">Últimas 48 h (por hora)</p>
+          <Sparkline points={e.history} className="w-full h-10" />
+        </div>
+      )}
+      {e.anomalies && (e.anomalies.length
+        ? <ul className="space-y-2">{e.anomalies.map((a) => <AnomalyItem key={a.kind} a={a} />)}</ul>
+        : l && <p className="text-sm text-green-600 dark:text-green-400">Sin anomalías en esta revisión.</p>)}
+      {e.hours_error && <p className="text-xs text-gray-400">No se pudo guardar la historia horaria: {e.hours_error}</p>}
+    </Card>
+  );
+}
+
+function Mini({ label, value, hint, alert }: { label: string; value: string; hint?: string; alert?: boolean }) {
+  return (
+    <div className="rounded-xl border border-gray-200 dark:border-navy-700 bg-gray-50 dark:bg-navy-700/50 px-3 py-2">
+      <p className="text-[11px] text-gray-500 dark:text-gray-400">{label}</p>
+      <p className={`text-lg font-semibold tabular-nums ${alert ? "text-red-500" : "text-gray-900 dark:text-white"}`}>{value}</p>
+      {hint && <p className="text-[11px] text-gray-400">{hint}</p>}
+    </div>
+  );
+}
+
+function ScanCard({ s }: { s: SecurityScan }) {
+  return (
+    <Card title={<><h3 className="font-semibold text-gray-900 dark:text-white">Escaneos en {s.host}</h3>
+      <p className="text-xs text-gray-500 dark:text-gray-400">Pedidos a .env, .git, wp-admin, phpMyAdmin y similares en todo el sitio</p></>}
+      right={s.anomaly && <SevBadge s={s.anomaly.severity} />}>
+      {s.error ? <Notice tone="error">{s.error}</Notice>
+        : !s.requests ? <p className="text-sm text-green-600 dark:text-green-400">Nadie anduvo buscando archivos sensibles.</p>
+        : <>
+            <p className="text-sm text-gray-600 dark:text-gray-300">
+              {n(s.requests)} pedidos de sondeo desde {s.ips.length} IP{s.ips.length > 1 ? "s" : ""}.
+              {s.anomaly ? " " + s.anomaly.title + "." : " Ninguna probó suficientes rutas como para ser un escáner."}
+            </p>
+            <IpList ips={s.ips} />
+          </>}
+    </Card>
+  );
+}
+
+function AnomaliesTab({ data, onCheck }: { data: SecurityOverview; onCheck: () => void }) {
+  if (!data.configured) return <Notice tone="warn">Configurá Cloudflare en Admin → Cloudflare para usar esta sección.</Notice>;
+  if (!data.endpoints.length) return <Notice>No hay URLs vigiladas. Agregalas en <b>Configuración</b>.</Notice>;
+  return (
+    <div className="space-y-4">
+      <div className="flex items-center justify-between gap-3 flex-wrap text-sm text-gray-500 dark:text-gray-400">
+        <span>
+          {data.running ? "Revisando…" : data.checked_at ? `Última revisión ${when(data.checked_at)}` : "Sin revisar"} ·
+          cada {data.every_minutes} min, mirando los últimos {data.window_minutes} min ·
+          países esperados {data.countries.map((c) => `${flag(c)} ${c}`).join(" ")}
+          {!data.enabled && " · revisión automática desactivada"}
+        </span>
+        <button type="button" className="btn-secondary" onClick={onCheck} disabled={data.running}>
+          {data.running ? "Revisando…" : "Revisar ahora"}
+        </button>
+      </div>
+      {data.error && <Notice tone="error">{data.error}</Notice>}
+      <div className="grid gap-4 xl:grid-cols-2">
+        {data.endpoints.map((e) => <EndpointCard key={e.key} e={e} windowMin={data.window_minutes} />)}
+        {data.scanners.map((s) => <ScanCard key={s.host} s={s} />)}
+      </div>
+    </div>
+  );
+}
+
+function IncidentsTab({ onChange }: { onChange: () => void }) {
+  const [filter, setFilter] = useState<"active" | "resolved">("active");
+  const [rows, setRows] = useState<SecurityIncident[] | null>(null);
+  const [err, setErr] = useState("");
+  const [open, setOpen] = useState<number | null>(null);
+  const load = useCallback(() => {
+    getSecurityIncidents(filter).then(setRows).catch((e) => setErr(extractError(e)));
+  }, [filter]);
+  useEffect(() => { setRows(null); load(); }, [load]);
+  const act = async (id: number, status: SecurityIncident["status"]) => {
+    try { await updateSecurityIncident(id, status); load(); onChange(); } catch (e) { setErr(extractError(e)); }
+  };
+  return (
+    <div className="space-y-4">
+      <div className="flex gap-2">
+        {(["active", "resolved"] as const).map((f) => (
+          <button key={f} type="button" onClick={() => setFilter(f)}
+                  className={`px-3 py-1.5 rounded-lg text-sm ${filter === f ? "bg-accent text-white" : "btn-secondary"}`}>
+            {f === "active" ? "Activos" : "Resueltos"}
+          </button>
+        ))}
+      </div>
+      {err && <Notice tone="error">{err}</Notice>}
+      {!rows ? <p className="text-sm text-gray-400">Cargando…</p>
+        : !rows.length ? <Notice>{filter === "active" ? "No hay incidentes activos." : "No hay incidentes resueltos."}</Notice>
+        : (
+          <ul className="space-y-2">
+            {rows.map((i) => (
+              <li key={i.id} className="card px-4 py-3">
+                <div className="flex items-start gap-3 flex-wrap">
+                  <SevBadge s={i.severity} />
+                  <div className="min-w-0 flex-1">
+                    <p className="text-sm font-medium text-gray-900 dark:text-white">
+                      {i.title} {i.status === "ack" && <span className="text-xs text-gray-400 font-normal">· visto</span>}
+                    </p>
+                    <p className="text-xs text-gray-500 dark:text-gray-400">
+                      {i.endpoint_label} · desde {when(i.first_seen)} · última vez {when(i.last_seen)} · {i.hits} revisión{i.hits > 1 ? "es" : ""}
+                      {i.resolved_at && ` · resuelto ${when(i.resolved_at)} por ${i.resolved_by === "auto" ? "inactividad" : i.resolved_by}`}
+                    </p>
+                  </div>
+                  <div className="flex gap-2 shrink-0">
+                    <button type="button" className="btn-secondary !py-1 !px-2.5 text-xs" onClick={() => setOpen(open === i.id ? null : i.id)}>
+                      {open === i.id ? "Ocultar" : "Detalle"}
+                    </button>
+                    {i.status === "open" && <button type="button" className="btn-secondary !py-1 !px-2.5 text-xs" onClick={() => act(i.id, "ack")}>Visto</button>}
+                    {i.status !== "resolved"
+                      ? <button type="button" className="btn-secondary !py-1 !px-2.5 text-xs" onClick={() => act(i.id, "resolved")}>Resolver</button>
+                      : <button type="button" className="btn-secondary !py-1 !px-2.5 text-xs" onClick={() => act(i.id, "open")}>Reabrir</button>}
+                  </div>
+                </div>
+                {open === i.id && (
+                  <div className="mt-3 space-y-2">
+                    <p className="text-sm text-gray-600 dark:text-gray-300">{i.detail}</p>
+                    <IpList ips={i.evidence.ips ?? []} />
+                  </div>
+                )}
+              </li>
+            ))}
+          </ul>
+        )}
+    </div>
+  );
+}
+
+function PostureTab() {
+  const [data, setData] = useState<ZonePosture[] | null>(null);
+  const [err, setErr] = useState("");
+  const [loading, setLoading] = useState(false);
+  const load = useCallback((refresh = false) => {
+    setLoading(true);
+    getSecurityPosture(refresh).then((d) => { setData(d); setErr(""); }).catch((e) => setErr(extractError(e))).finally(() => setLoading(false));
+  }, []);
+  useEffect(() => { load(); }, [load]);
+  return (
+    <div className="space-y-4">
+      <div className="flex items-center justify-between gap-3 flex-wrap">
+        <p className="text-sm text-gray-500 dark:text-gray-400">Configuración de seguridad de cada zona de Cloudflare que contiene una URL vigilada.</p>
+        <button type="button" className="btn-secondary" onClick={() => load(true)} disabled={loading}>{loading ? "Leyendo…" : "Volver a leer"}</button>
+      </div>
+      {err && <Notice tone="error">{err}</Notice>}
+      {data && !data.length && <Notice>No hay URLs vigiladas dentro de una zona de la cuenta.</Notice>}
+      {data?.map((z) => (
+        <Card key={z.zone}
+              title={<><h3 className="font-semibold text-gray-900 dark:text-white">{z.zone}</h3>
+                <p className="text-xs text-gray-500 dark:text-gray-400">Plan {z.plan ?? "?"} · {Object.keys(z.hosts).join(", ")}</p></>}
+              right={z.score != null && (
+                <span className={`text-2xl font-bold tabular-nums ${z.score >= 80 ? "text-green-600 dark:text-green-400" : z.score >= 50 ? "text-orange-500" : "text-red-500"}`}>
+                  {z.score}<span className="text-sm text-gray-400">/100</span>
+                </span>)}>
+          <ul className="divide-y divide-gray-100 dark:divide-navy-700">
+            {z.checks.map((c) => (
+              <li key={c.id} className="py-2 flex gap-3">
+                <span className={`w-5 text-center font-bold ${CHECK_STYLE[c.status]}`}>{CHECK_ICON[c.status]}</span>
+                <div className="min-w-0">
+                  <p className="text-sm text-gray-900 dark:text-white">{c.label}</p>
+                  <p className="text-xs text-gray-500 dark:text-gray-400">{c.detail}{c.status !== "ok" && c.fix && <> — <span className="text-gray-600 dark:text-gray-300">{c.fix}</span></>}</p>
+                </div>
+              </li>
+            ))}
+          </ul>
+          {z.suggested_rules.length > 0 && (
+            <div className="space-y-3">
+              <p className="text-xs font-semibold uppercase text-gray-500 dark:text-gray-400">Reglas sugeridas</p>
+              {z.suggested_rules.map((r) => (
+                <div key={r.kind} className="rounded-xl border border-gray-200 dark:border-navy-700 p-3 space-y-1.5">
+                  <div className="flex items-start justify-between gap-3">
+                    <div>
+                      <p className="text-sm font-medium text-gray-900 dark:text-white">{r.title}</p>
+                      <p className="text-xs text-gray-500 dark:text-gray-400">{r.where}</p>
+                    </div>
+                    <Copy text={r.expression} />
+                  </div>
+                  <pre className="text-xs font-mono bg-gray-50 dark:bg-navy-900 rounded-lg p-2 whitespace-pre-wrap break-all">{r.expression}</pre>
+                  {r.note && <p className="text-xs text-gray-500 dark:text-gray-400">{r.note}</p>}
+                </div>
+              ))}
+            </div>
+          )}
+        </Card>
+      ))}
+    </div>
+  );
+}
+
+function parseCountries(text: string): string[] {
+  return Array.from(new Set(text.split(/[\s,;]+/).map((c) => c.trim().toUpperCase()).filter(Boolean)));
+}
+
+function WatchedRow({ e, onSaved }: { e: SecurityEndpoint; onSaved: () => void }) {
+  const [label, setLabel] = useState(e.label ?? "");
+  const [kind, setKind] = useState<SecurityKind>(e.kind ?? "public");
+  const [countries, setCountries] = useState(e.custom_countries ? e.countries.join(", ") : "");
+  const [msg, setMsg] = useState("");
+  const dirty = label !== (e.label ?? "") || kind !== (e.kind ?? "public") || countries !== (e.custom_countries ? e.countries.join(", ") : "");
+  const save = async () => {
+    try {
+      const list = parseCountries(countries);
+      await updateSecurityWatched({ key: e.key, label: label || null, kind, countries: list.length ? list : null });
+      setMsg("Guardado"); onSaved();
+    } catch (err) { setMsg(extractError(err)); }
+  };
+  const remove = async () => {
+    if (!window.confirm(`¿Dejar de vigilar ${e.url}? La historia guardada se conserva.`)) return;
+    try { await deleteWatchedEndpoint(e.key); onSaved(); } catch (err) { setMsg(extractError(err)); }
+  };
+  return (
+    <li className="py-3 grid gap-2 md:grid-cols-[1fr_10rem_12rem_auto] md:items-end">
+      <div className="min-w-0">
+        <p className="text-xs font-mono text-gray-500 dark:text-gray-400 truncate mb-1">{e.url}</p>
+        <input className="field" value={label} onChange={(ev) => setLabel(ev.target.value)} placeholder="Nombre" />
+      </div>
+      <select className="field" value={kind} onChange={(ev) => setKind(ev.target.value as SecurityKind)} title={KIND_HINT[kind]}>
+        {(Object.keys(KIND_LABEL) as SecurityKind[]).map((k) => <option key={k} value={k}>{KIND_LABEL[k]}</option>)}
+      </select>
+      <input className="field" value={countries} onChange={(ev) => setCountries(ev.target.value)} placeholder="Países: los generales" />
+      <div className="flex gap-2 items-center">
+        <button type="button" className="btn-primary !py-2" onClick={save} disabled={!dirty}>Guardar</button>
+        <button type="button" className="btn-secondary" onClick={remove} title="Dejar de vigilar">✕</button>
+        {msg && <span className="text-xs text-gray-500">{msg}</span>}
+      </div>
+    </li>
+  );
+}
+
+function ConfigTab({ endpoints, onChange }: { endpoints: SecurityEndpoint[]; onChange: () => void }) {
+  const [cfg, setCfg] = useState<SecurityConfig | null>(null);
+  const [countries, setCountries] = useState("");
+  const [msg, setMsg] = useState<{ tone: "info" | "error"; text: string } | null>(null);
+  const [url, setUrl] = useState("");
+  const [label, setLabel] = useState("");
+  const [kind, setKind] = useState<SecurityKind>("public");
+
+  useEffect(() => {
+    getSecurityConfig().then((c) => { setCfg(c); setCountries(c.countries.join(", ")); })
+      .catch((e) => setMsg({ tone: "error", text: extractError(e) }));
+  }, []);
+  if (!cfg) return msg ? <Notice tone="error">{msg.text}</Notice> : <p className="text-sm text-gray-400">Cargando…</p>;
+
+  const save = async () => {
+    try {
+      const saved = await saveSecurityConfig({ ...cfg, countries: parseCountries(countries) });
+      setCfg(saved); setCountries(saved.countries.join(", "));
+      setMsg({ tone: "info", text: "Configuración guardada." }); onChange();
+    } catch (e) { setMsg({ tone: "error", text: extractError(e) }); }
+  };
+  const test = async () => {
+    try { await testSecurityNotify(); setMsg({ tone: "info", text: "Mensaje de prueba enviado." }); }
+    catch (e) { setMsg({ tone: "error", text: extractError(e) }); }
+  };
+  const add = async () => {
+    try {
+      await addWatchedEndpoint(url, label || undefined, kind);
+      setUrl(""); setLabel(""); setKind("public"); onChange();
+    } catch (e) { setMsg({ tone: "error", text: extractError(e) }); }
+  };
+
+  return (
+    <div className="space-y-4">
+      {msg && <Notice tone={msg.tone === "error" ? "error" : "info"}>{msg.text}</Notice>}
+      <Card title={<h3 className="font-semibold text-gray-900 dark:text-white">General</h3>}>
+        <label className="flex items-center gap-2 text-sm">
+          <input type="checkbox" checked={cfg.enabled} onChange={(e) => setCfg({ ...cfg, enabled: e.target.checked })} />
+          Revisar automáticamente cada 10 minutos y registrar incidentes
+        </label>
+        <div className="grid gap-4 md:grid-cols-2">
+          <div>
+            <label className="field-label">Países donde operamos</label>
+            <input className="field" value={countries} onChange={(e) => setCountries(e.target.value)} placeholder="AR, CO, PA, US" />
+            <p className="text-xs text-gray-400 mt-1">
+              {parseCountries(countries).map((c) => `${flag(c)} ${countryName(c)}`).join(" · ")} — el resto se marca como inesperado; Tor siempre alerta.
+            </p>
+          </div>
+          <div>
+            <label className="field-label">Severidad mínima para avisar</label>
+            <select className="field" value={cfg.min_severity} onChange={(e) => setCfg({ ...cfg, min_severity: e.target.value as Severity })}>
+              <option value="low">Baja (todo)</option><option value="medium">Media</option><option value="high">Solo alta</option>
+            </select>
+          </div>
+          <div>
+            <label className="field-label">Webhook de Google Chat</label>
+            <input className="field" value={cfg.webhook_url} onChange={(e) => setCfg({ ...cfg, webhook_url: e.target.value })}
+                   placeholder="https://chat.googleapis.com/v1/spaces/…" />
+          </div>
+          <div>
+            <label className="field-label">URL del sitio (para el link del aviso)</label>
+            <input className="field" value={cfg.base_url} onChange={(e) => setCfg({ ...cfg, base_url: e.target.value })} placeholder="https://deploy.ejemplo.com" />
+          </div>
+        </div>
+        <div className="flex gap-2">
+          <button type="button" className="btn-primary" onClick={save}>Guardar</button>
+          <button type="button" className="btn-secondary" onClick={test} disabled={!cfg.webhook_url}>Probar aviso</button>
+        </div>
+      </Card>
+
+      <Card title={<><h3 className="font-semibold text-gray-900 dark:text-white">URLs vigiladas</h3>
+        <p className="text-xs text-gray-500 dark:text-gray-400">Las mismas que en Admin → Cloudflare. El tipo ajusta los umbrales; los países por URL reemplazan a los generales.</p></>}>
+        <ul className="divide-y divide-gray-100 dark:divide-navy-700">
+          {endpoints.map((e) => <WatchedRow key={e.key + (e.label ?? "") + (e.kind ?? "") + e.countries.join()} e={e} onSaved={onChange} />)}
+        </ul>
+        <div className="grid gap-2 md:grid-cols-[1fr_12rem_10rem_auto] md:items-end">
+          <div>
+            <label className="field-label">Nueva URL</label>
+            <input className="field" value={url} onChange={(e) => setUrl(e.target.value)} placeholder="https://tienda.com/api/login" />
+          </div>
+          <input className="field" value={label} onChange={(e) => setLabel(e.target.value)} placeholder="Nombre (opcional)" />
+          <select className="field" value={kind} onChange={(e) => setKind(e.target.value as SecurityKind)}>
+            {(Object.keys(KIND_LABEL) as SecurityKind[]).map((k) => <option key={k} value={k}>{KIND_LABEL[k]}</option>)}
+          </select>
+          <button type="button" className="btn-primary !py-2" onClick={add} disabled={!url.trim()}>Agregar</button>
+        </div>
+        <p className="text-xs text-gray-400">{KIND_HINT[kind]}</p>
+      </Card>
+    </div>
+  );
+}
+
+export default function SecurityPage() {
+  const [tab, setTab] = useState<Tab>("anomalies");
+  const [data, setData] = useState<SecurityOverview | null>(null);
+  const [err, setErr] = useState("");
+
+  const load = useCallback(() => {
+    getSecurityOverview().then((d) => { setData(d); setErr(""); }).catch((e) => setErr(extractError(e)));
+  }, []);
+  useEffect(() => { load(); }, [load]);
+  // Poll faster while a check runs, otherwise once a minute
+  useEffect(() => {
+    const t = setInterval(load, data?.running ? 4000 : 60000);
+    return () => clearInterval(t);
+  }, [load, data?.running]);
+
+  const check = async () => {
+    try { await runSecurityCheck(); setData((d) => d && { ...d, running: true }); } catch (e) { setErr(extractError(e)); }
+  };
+  const badge = useMemo(() => data?.open_incidents ?? 0, [data]);
+
+  return (
+    <AuthGuard allowedRoles={["admin"]} wide>
+      <div className="space-y-6">
+        <div>
+          <h1 className="text-2xl font-bold text-gray-900 dark:text-white mb-1">Seguridad</h1>
+          <p className="text-gray-500 dark:text-gray-400 text-sm">Anomalías en las URLs vigiladas, incidentes y configuración de Cloudflare</p>
+        </div>
+        <div className="flex gap-1 bg-gray-100 dark:bg-navy-800 border border-gray-200 dark:border-navy-700 rounded-xl p-1 overflow-x-auto">
+          {TABS.map((t) => (
+            <button key={t.id} type="button" onClick={() => setTab(t.id)}
+                    className={`px-4 py-2 rounded-lg text-sm font-medium transition whitespace-nowrap ${tab === t.id
+                      ? "bg-accent text-white" : "text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white"}`}>
+              {t.label}
+              {t.id === "incidents" && badge > 0 && (
+                <span className={`ml-1.5 text-[11px] rounded-full px-1.5 ${tab === t.id ? "bg-white/25" : "bg-red-500 text-white"}`}>{badge}</span>
+              )}
+            </button>
+          ))}
+        </div>
+        {err && <Notice tone="error">{err}</Notice>}
+        {tab === "anomalies" && (data ? <AnomaliesTab data={data} onCheck={check} /> : !err && <p className="text-sm text-gray-400">Cargando…</p>)}
+        {tab === "incidents" && <IncidentsTab onChange={load} />}
+        {tab === "posture" && <PostureTab />}
+        {tab === "investigate" && <EndpointSecurity />}
+        {tab === "config" && (data ? <ConfigTab endpoints={data.endpoints} onChange={load} /> : null)}
+      </div>
+    </AuthGuard>
+  );
+}
