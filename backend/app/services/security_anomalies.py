@@ -52,7 +52,99 @@ SCANNER_PATTERNS = [
     "%phpmyadmin%", "%/phpinfo%", "%/vendor/phpunit/%", "%/cgi-bin/%", "%/server-status%",
     "%/actuator%", "%/boaform/%", "%/HNAP1%", "%/owa/%", "%/autodiscover/%", "%/config.json%",
     "%/.vscode/%", "%/backup.%", "%.sql%", "%/admin.php%", "%/shell%", "%/etc/passwd%",
+    "%setup-config%", "%wlwmanifest%", "%/php-cgi%", "%/_ignition/%", "%thinkphp%", "%/.npmrc%", "%.bak%",
+    "%/GponForm%", "%/solr/%", "%/jolokia%", "%/ecp/%", "%/remote/fgt%", "%/global-protect/%",
 ]
+# Sites that don't run PHP: ANY .php request is a probe (Cloudflare `like` patterns are case-sensitive).
+PHP_PATTERNS = ["%.php%", "%.PHP%", "%.phtml%"]
+
+
+def scanner_patterns(uses_php: bool = False) -> list[str]:
+    return SCANNER_PATTERNS if uses_php else SCANNER_PATTERNS + PHP_PATTERNS
+
+
+# What the scanner is looking for. First match wins, so the specific families go first.
+SCAN_FAMILIES = [
+    ("wordpress", "WordPress", re.compile(r"/wp-|xmlrpc\.php|wlwmanifest", re.I),
+     "Buscan un WordPress: paneles, instalaciones a medio terminar y fuerza bruta de contraseñas."),
+    ("php", "Vulnerabilidades de PHP", re.compile(r"\.(php\d?|phtml)\b|php-cgi|phpunit|phpmyadmin|/pma/|thinkphp|_ignition|/vendor/", re.I),
+     "Prueban fallas conocidas de PHP y sus frameworks (PHPUnit, PHP-CGI, Laravel, ThinkPHP, phpMyAdmin)."),
+    ("secrets", "Archivos con secretos", re.compile(r"/\.(env|git|aws|ssh|svn|vscode|htaccess|npmrc|DS_Store)|config\.json", re.I),
+     "Buscan claves y contraseñas publicadas por error (.env, .git, credenciales de AWS)."),
+    ("backups", "Backups y bases de datos", re.compile(r"\.sql|/backup\.|\.bak\b", re.I),
+     "Buscan copias de la base de datos o del sitio."),
+    ("java", "Java / Spring", re.compile(r"/actuator|/jolokia|/solr/", re.I),
+     "Prueban consolas de administración de Java (Spring Boot Actuator, Jolokia, Solr)."),
+    ("corporate", "VPN y correo corporativo", re.compile(r"/owa/|/autodiscover|/ecp/|/remote/fgt|/global-protect", re.I),
+     "Prueban fallas de Exchange, Fortinet y Palo Alto."),
+    ("devices", "Routers y cámaras (IoT)", re.compile(r"/cgi-bin/|/boaform|/HNAP1|/GponForm", re.I),
+     "Bots que buscan routers y cámaras para sumarlos a una botnet. No apuntan a ustedes en particular."),
+    ("rce", "Ejecución remota / path traversal", re.compile(r"/etc/passwd|\.\./|%2e%2e|/shell", re.I),
+     "Intentan leer archivos del servidor o ejecutar comandos."),
+]
+# Exploit paths with a well-known name: shown next to the family so the hits are easy to google.
+SCAN_HINTS = [
+    (re.compile(r"vendor/phpunit/.*eval-stdin", re.I), "CVE-2017-9841 · PHPUnit eval-stdin (ejecución remota)"),
+    (re.compile(r"php-cgi", re.I), "CVE-2024-4577 · PHP-CGI en Windows (ejecución remota)"),
+    (re.compile(r"_ignition/execute-solution", re.I), "CVE-2021-3129 · Laravel Ignition (ejecución remota)"),
+    (re.compile(r"thinkphp|invokefunction", re.I), "CVE-2018-20062 · ThinkPHP (ejecución remota)"),
+    (re.compile(r"setup-config\.php|wp-admin/install\.php", re.I), "Toma de instalaciones de WordPress sin terminar"),
+    (re.compile(r"xmlrpc\.php", re.I), "Fuerza bruta de contraseñas por XML-RPC de WordPress"),
+    (re.compile(r"wp-login\.php", re.I), "Fuerza bruta del login de WordPress"),
+    (re.compile(r"phpmyadmin|/pma/", re.I), "Paneles phpMyAdmin expuestos"),
+    (re.compile(r"/actuator/gateway", re.I), "CVE-2022-22947 · Spring Cloud Gateway"),
+    (re.compile(r"/actuator/(env|heapdump)", re.I), "Spring Boot Actuator expuesto (filtra variables y memoria)"),
+    (re.compile(r"/autodiscover/autodiscover\.json|/mapi/", re.I), "CVE-2021-34473 · Exchange ProxyShell"),
+    (re.compile(r"/remote/fgt", re.I), "CVE-2018-13379 · Fortinet SSL-VPN"),
+    (re.compile(r"/GponForm", re.I), "CVE-2018-10561 · routers GPON"),
+    (re.compile(r"/boaform", re.I), "Routers con servidor Boa (botnets tipo Mirai)"),
+]
+
+
+def scan_family(path: str) -> str:
+    for fid, _, rx, _ in SCAN_FAMILIES:
+        if rx.search(path):
+            return fid
+    return "other"
+
+
+def scan_families(ips: list[dict]) -> list[dict]:
+    """Per-family totals from scanner_findings() IPs (each with `hits` = {path: requests})."""
+    meta = {f[0]: (f[1], f[3]) for f in SCAN_FAMILIES}
+    fams: dict[str, dict] = {}
+    for i in ips:
+        for path, n in i["hits"].items():
+            fid = scan_family(path)
+            label, about = meta.get(fid, ("Otros sondeos", "Rutas que solo piden los escáneres."))
+            f = fams.setdefault(fid, {"id": fid, "label": label, "about": about, "requests": 0, "ips": set(),
+                                      "paths": {}, "hints": set()})
+            f["requests"] += n
+            f["ips"].add(i["ip"])
+            f["paths"][path] = f["paths"].get(path, 0) + n
+            f["hints"] |= {h for rx, h in SCAN_HINTS if rx.search(path)}
+    out = []
+    for f in sorted(fams.values(), key=lambda f: -f["requests"]):
+        out.append({**f, "ips": len(f["ips"]), "hints": sorted(f["hints"]),
+                    "paths": [p for p, _ in sorted(f["paths"].items(), key=lambda x: -x[1])[:8]]})
+    return out
+
+
+def block_expression(host: str, families: list[str], uses_php: bool = False) -> str | None:
+    """Copyable Cloudflare custom rule (action Block, works on Free) for what the scanners probed.
+    PHP/WordPress only when the sites don't run PHP; dotfiles keep /.well-known (certs, app links)."""
+    p = "http.request.uri.path"
+    parts = []
+    if not uses_php and {"php", "wordpress"} & set(families):
+        parts += [f'lower({p}) contains ".php"', f'starts_with({p}, "/wp-")']
+    if "secrets" in families:
+        parts.append(f'(starts_with({p}, "/.") and not starts_with({p}, "/.well-known/"))')
+    if "backups" in families:
+        parts += [f'ends_with(lower({p}), ".sql")', f'ends_with(lower({p}), ".bak")']
+    if "java" in families:
+        parts.append(f'starts_with({p}, "/actuator")')
+    if not parts:
+        return None
+    return f'(http.host eq "{host}" and ({" or ".join(parts)}))'
 
 
 def normalize_countries(values: list[str] | None) -> list[str]:
@@ -354,7 +446,7 @@ def detect(live: dict, expected: list[str], base: dict, kind: str, window_minute
     return sorted(found, key=lambda a: -SEVERITIES.index(a["severity"]))
 
 
-def scanner_findings(rows: list[dict]) -> dict:
+def scanner_findings(rows: list[dict], host: str = "", uses_php: bool = False) -> dict:
     """Rows grouped by (clientIP, clientRequestPath, clientCountryName, userAgent) for the scanner
     patterns → summary + anomaly (if any IP probed ≥ SCANNER_MIN_PATHS distinct paths)."""
     by_ip: dict[str, dict] = {}
@@ -363,22 +455,30 @@ def scanner_findings(rows: list[dict]) -> dict:
         d = g["dimensions"]
         total += g["count"]
         ip = by_ip.setdefault(d["clientIP"], {"ip": d["clientIP"], "country": d.get("clientCountryName") or "",
-                                              "user_agent": d.get("userAgent") or "", "requests": 0, "paths": set()})
+                                              "user_agent": d.get("userAgent") or "", "requests": 0, "hits": {}})
         ip["requests"] += g["count"]
-        ip["paths"].add(d["clientRequestPath"][:120])
-    ips = sorted(by_ip.values(), key=lambda i: (-len(i["paths"]), -i["requests"]))
+        path = d["clientRequestPath"][:120]
+        ip["hits"][path] = ip["hits"].get(path, 0) + g["count"]
+    ips = sorted(by_ip.values(), key=lambda i: (-len(i["hits"]), -i["requests"]))
+    families = scan_families(ips)
     for i in ips:
-        i["distinct_paths"] = len(i["paths"])
-        i["paths"] = sorted(i["paths"])[:15]
+        i["distinct_paths"] = len(i["hits"])
+        i["families"] = sorted({scan_family(p) for p in i["hits"]})
+        i["paths"] = sorted(i.pop("hits"))[:15]
     scanners = [i for i in ips if i["distinct_paths"] >= SCANNER_MIN_PATHS]
     anomaly = None
     if scanners:
         sev = "high" if len(scanners) >= 5 or total >= 500 else "medium"
-        anomaly = _anomaly("scanner", sev, f"Escaneo de vulnerabilidades desde {len(scanners)} IP(s)",
-                           "Pedidos a archivos y paneles que no existen en el sitio (.env, .git, wp-admin…): "
-                           "es el reconocimiento previo a un ataque.",
-                           ips=scanners[:20], requests=total)
-    return {"requests": total, "ips": ips[:50], "anomaly": anomaly}
+        seen = {f for i in scanners for f in i["families"]}
+        labels = [f["label"] for f in families if f["id"] in seen and f["id"] != "other"][:3]
+        what = f"Búsqueda de {', '.join(labels)}" if labels else "Escaneo de vulnerabilidades"
+        hints = sorted({h for f in families if f["id"] in seen for h in f["hints"]})
+        anomaly = _anomaly("scanner", sev, f"{what} desde {len(scanners)} IP(s)",
+                           "Pedidos a archivos y paneles que no existen en el sitio: es el reconocimiento previo a un ataque."
+                           + (f" Exploits conocidos: {'; '.join(hints[:4])}." if hints else ""),
+                           ips=scanners[:20], requests=total, families=[f["id"] for f in families])
+    block = block_expression(host, [f["id"] for f in families], uses_php) if host and families else None
+    return {"requests": total, "ips": ips[:50], "families": families, "block_rule": block, "anomaly": anomaly}
 
 
 # ── Incidents ─────────────────────────────────────────────────────────────────

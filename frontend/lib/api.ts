@@ -632,7 +632,9 @@ export interface SecurityEndpoint extends WatchedEndpoint {
 }
 export interface SecurityScan {
   host: string; requests: number; error?: string;
-  ips: { ip: string; country: string; user_agent: string; requests: number; paths: string[]; distinct_paths: number }[];
+  ips: { ip: string; country: string; user_agent: string; requests: number; paths: string[]; distinct_paths: number; families?: string[] }[];
+  families?: { id: string; label: string; about: string; requests: number; ips: number; paths: string[]; hints: string[] }[];
+  block_rule?: string | null;
   anomaly: SecurityAnomaly | null;
 }
 export interface SecurityOverview {
@@ -647,7 +649,7 @@ export interface SecurityIncident {
 }
 export interface SecurityConfig {
   enabled: boolean; countries: string[]; webhook_url: string; min_severity: Severity; base_url: string;
-  digest_enabled: boolean; digest_weekday: number; digest_time: string;
+  digest_enabled: boolean; digest_weekday: number; digest_time: string; uses_php: boolean;
 }
 export interface PostureCheck { id: string; label: string; status: "ok" | "warn" | "fail" | "unknown"; detail: string; fix: string }
 export interface ZonePosture {

@@ -280,7 +280,7 @@ function Mini({ label, value, hint, alert }: { label: string; value: string; hin
 function ScanCard({ s }: { s: SecurityScan }) {
   return (
     <Card title={<><h3 className="font-semibold text-gray-900 dark:text-white">Escaneos en {s.host}</h3>
-      <p className="text-xs text-gray-500 dark:text-gray-400">Pedidos a .env, .git, wp-admin, phpMyAdmin y similares en todo el sitio</p></>}
+      <p className="text-xs text-gray-500 dark:text-gray-400">Pedidos a .env, .git, wp-admin, archivos .php y similares en todo el sitio</p></>}
       right={s.anomaly && <SevBadge s={s.anomaly.severity} />}>
       {s.error ? <Notice tone="error">{s.error}</Notice>
         : !s.requests ? <p className="text-sm text-green-600 dark:text-green-400">Nadie anduvo buscando archivos sensibles.</p>
@@ -289,6 +289,33 @@ function ScanCard({ s }: { s: SecurityScan }) {
               {n(s.requests)} pedidos de sondeo desde {s.ips.length} IP{s.ips.length > 1 ? "s" : ""}.
               {s.anomaly ? " " + s.anomaly.title + "." : " Ninguna probó suficientes rutas como para ser un escáner."}
             </p>
+            {s.families && s.families.length > 0 && (
+              <div className="grid gap-2 md:grid-cols-2">
+                {s.families.map((f) => (
+                  <div key={f.id} className="rounded-xl border border-gray-200 dark:border-navy-700 p-3 space-y-1">
+                    <div className="flex items-baseline justify-between gap-2">
+                      <p className="text-sm font-semibold text-gray-900 dark:text-white">{f.label}</p>
+                      <p className="text-xs text-gray-500 tabular-nums whitespace-nowrap">{n(f.requests)} pedidos · {f.ips} IP{f.ips > 1 ? "s" : ""}</p>
+                    </div>
+                    <p className="text-xs text-gray-500 dark:text-gray-400">{f.about}</p>
+                    {f.hints.map((h) => <p key={h} className="text-xs text-orange-600 dark:text-orange-400">⚠ {h}</p>)}
+                    <p className="text-[11px] font-mono text-gray-400 break-all">{f.paths.join("  ")}</p>
+                  </div>
+                ))}
+              </div>
+            )}
+            {s.block_rule && (
+              <div className="rounded-xl bg-gray-50 dark:bg-navy-700/50 p-3 space-y-2">
+                <div className="flex items-start justify-between gap-2">
+                  <p className="text-xs text-gray-600 dark:text-gray-300">
+                    <b>Regla sugerida para bloquearlos.</b> En Cloudflare → la zona → Security → WAF → Custom rules → Create rule → &quot;Edit expression&quot;,
+                    pegá esto y elegí la acción <b>Block</b>. Entra en el plan Free. Si algún sitio usa PHP, marcalo en Configuración antes de copiarla.
+                  </p>
+                  <Copy text={s.block_rule} />
+                </div>
+                <pre className="text-[11px] font-mono whitespace-pre-wrap break-all text-gray-700 dark:text-gray-200">{s.block_rule}</pre>
+              </div>
+            )}
             <IpList ips={s.ips} />
           </>}
     </Card>
@@ -888,6 +915,11 @@ function ConfigTab({ endpoints, onChange, allowRules, onAllowChange }: {
               <option value="low">Baja (todo)</option><option value="medium">Media</option><option value="high">Solo alta</option>
             </select>
           </div>
+          <label className="flex items-start gap-2 text-sm md:col-span-2">
+            <input type="checkbox" className="mt-1" checked={cfg.uses_php} onChange={(e) => setCfg({ ...cfg, uses_php: e.target.checked })} />
+            <span>Algún sitio vigilado usa PHP<span className="block text-xs text-gray-500 dark:text-gray-400">
+              Dejalo sin marcar si no: así cualquier pedido a un archivo .php cuenta como sondeo, y la regla sugerida los bloquea.</span></span>
+          </label>
           <div>
             <label className="field-label">Webhook de Google Chat</label>
             <input className="field" value={cfg.webhook_url} onChange={(e) => setCfg({ ...cfg, webhook_url: e.target.value })}

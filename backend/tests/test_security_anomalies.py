@@ -235,3 +235,26 @@ def test_repeat_offenders_and_digest():
     assert "3 incidente(s)" in txt and "1.1.1.1" in txt and "70/100" in txt and "HSTS" in txt
     assert txt.endswith("https://x.test/security")
     assert "Sin incidentes" in sa.digest_text([], [], [], 0)
+
+
+def test_scanner_families_hints_and_block_rule():
+    paths = ("/wp-admin/setup-config.php", "/wp-login.php", "/xmlrpc.php", "/vendor/phpunit/phpunit/src/Util/PHP/eval-stdin.php",
+             "/index.php", "/.env", "/cgi-bin/luci")
+    rows = [g(2, clientIP="9.9.9.9", clientRequestPath=p, clientCountryName="CN", userAgent="zgrab") for p in paths]
+    out = sa.scanner_findings(rows, "shop.example.com")
+    fams = {f["id"]: f for f in out["families"]}
+    assert fams["wordpress"]["requests"] == 6 and fams["php"]["requests"] == 4
+    assert "CVE-2017-9841 · PHPUnit eval-stdin (ejecución remota)" in fams["php"]["hints"]
+    assert "Toma de instalaciones de WordPress sin terminar" in fams["wordpress"]["hints"]
+    assert set(out["ips"][0]["families"]) == {"wordpress", "php", "secrets", "devices"}
+    assert out["anomaly"]["title"].startswith("Búsqueda de WordPress, Vulnerabilidades de PHP")
+    assert "CVE-2017-9841" in out["anomaly"]["detail"]
+    rule = out["block_rule"]
+    assert rule.startswith('(http.host eq "shop.example.com"') and '".php"' in rule and "/.well-known/" in rule
+    assert '".php"' not in sa.scanner_findings(rows, "shop.example.com", uses_php=True)["block_rule"]
+
+
+def test_scanner_patterns_php():
+    assert "%.php%" in sa.scanner_patterns() and "%.php%" not in sa.scanner_patterns(uses_php=True)
+    assert sa.scan_family("/foo/bar.php") == "php" and sa.scan_family("/HNAP1") == "devices"
+    assert sa.block_expression("x.com", ["devices"]) is None

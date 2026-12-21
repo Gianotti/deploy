@@ -62,6 +62,7 @@ class SecurityConfig(BaseModel):
     digest_enabled: bool = False
     digest_weekday: int = 0          # 0 = Monday
     digest_time: str = "12:00"       # HH:MM UTC
+    uses_php: bool = False           # False: any .php request is a probe
 
 
 def load_config(db: Session) -> SecurityConfig:
@@ -229,14 +230,14 @@ def fetch_hours(creds: dict, w: dict, start: datetime, end: datetime) -> dict[st
     raise RuntimeError(f"Cloudflare GraphQL: {json.dumps(d.get('errors'))[:300]}")
 
 
-def fetch_scan(creds: dict, host: str, end: datetime) -> dict:
+def fetch_scan(creds: dict, host: str, end: datetime, uses_php: bool = False) -> dict:
     zone = _zone_for(creds, host)
     f = {"datetime_geq": cf._iso(end - timedelta(minutes=WINDOW)), "datetime_lt": cf._iso(end),
-         "clientRequestHTTPHost": host, "OR": [{"clientRequestPath_like": p} for p in sa.SCANNER_PATTERNS]}
+         "clientRequestHTTPHost": host, "OR": [{"clientRequestPath_like": p} for p in sa.scanner_patterns(uses_php)]}
     d = cf._graphql(creds["api_token"], _SCAN_QUERY, {"z": zone["id"], "f": f})
     if d.get("errors") or not d.get("data"):
         raise RuntimeError(f"Cloudflare GraphQL: {json.dumps(d.get('errors'))[:300]}")
-    return sa.scanner_findings(d["data"]["viewer"]["zones"][0]["rows"])
+    return sa.scanner_findings(d["data"]["viewer"]["zones"][0]["rows"], host, uses_php)
 
 
 # ── Checks ────────────────────────────────────────────────────────────────────
@@ -350,7 +351,7 @@ def run_checks() -> dict:
 
         def scan(host: str) -> dict:
             try:
-                return {"host": host, **fetch_scan(creds, host, now)}
+                return {"host": host, **fetch_scan(creds, host, now, cfg.uses_php)}
             except Exception as e:
                 return {"host": host, "error": str(e)[:300], "requests": 0, "ips": [], "anomaly": None}
 
