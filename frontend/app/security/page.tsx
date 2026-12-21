@@ -5,20 +5,23 @@
  * incidents, Cloudflare posture per zone, the live endpoint investigator and the config.
  * Payloads include end users' IPs: never reuse these components on /landing or /public.
  */
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
 import AuthGuard from "@/components/AuthGuard";
 import EndpointSecurity from "@/components/admin/EndpointSecurity";
 import { Sparkline } from "@/components/landing/parts";
 import {
-  addWatchedEndpoint, deleteWatchedEndpoint, extractError, getSecurityConfig, getSecurityIncidents, getSecurityOverview,
-  getSecurityPosture, runSecurityCheck, saveSecurityConfig, testSecurityNotify, updateSecurityIncident, updateSecurityWatched,
-  type SecurityAnomaly, type SecurityConfig, type SecurityEndpoint, type SecurityIncident, type SecurityKind,
-  type SecurityOverview, type SecurityScan, type Severity, type ZonePosture,
+  addSecurityAllow, addWatchedEndpoint, applyPostureRule, deleteSecurityAllow, deleteWatchedEndpoint, extractError,
+  getSecurityAllow, getSecurityConfig, getSecurityDigestPreview, getSecurityIncidents, getSecurityOffenders, getSecurityOverview,
+  getSecurityPosture, runSecurityCheck, saveSecurityConfig, testSecurityDigest, testSecurityNotify, updateSecurityIncident,
+  updateSecurityWatched,
+  type AllowType, type SecurityAllowRule, type SecurityAnomaly, type SecurityConfig, type SecurityEndpoint, type SecurityIncident,
+  type SecurityKind, type SecurityOffender, type SecurityOverview, type SecurityScan, type Severity, type ZonePosture,
 } from "@/lib/api";
 
-type Tab = "anomalies" | "incidents" | "posture" | "investigate" | "config";
+type Tab = "anomalies" | "incidents" | "offenders" | "posture" | "investigate" | "config";
 const TABS: { id: Tab; label: string }[] = [
-  { id: "anomalies", label: "Anomalías" }, { id: "incidents", label: "Incidentes" }, { id: "posture", label: "Postura" },
+  { id: "anomalies", label: "Anomalías" }, { id: "incidents", label: "Incidentes" }, { id: "offenders", label: "IPs reincidentes" },
+  { id: "posture", label: "Postura" },
   { id: "investigate", label: "Investigar" }, { id: "config", label: "Configuración" },
 ];
 const KIND_LABEL: Record<SecurityKind, string> = { login: "Login", payments: "Pagos", api: "API", public: "Público" };
@@ -38,6 +41,37 @@ const CHECK_STYLE = {
   ok: "text-green-600 dark:text-green-400", warn: "text-orange-500", fail: "text-red-500", unknown: "text-gray-400",
 };
 const CHECK_ICON = { ok: "✓", warn: "!", fail: "✕", unknown: "?" };
+const ANOMALY_KINDS: Record<string, string> = {
+  geo: "Países no esperados", tor: "Tor", volume: "Picos de tráfico", enumeration: "Enumeración de IDs", rate: "Ráfagas por IP",
+  automation: "Scripts/bots", errors_4xx: "Errores 4xx", errors_5xx: "Errores 5xx", scanner: "Escaneos",
+  new_ua: "Clientes nuevos", spoofing: "Suplantación de integrador",
+};
+const ALLOW_LABEL: Record<AllowType, string> = { ip: "IP", ua: "User-Agent contiene", kind: "Silenciar tipo" };
+const WEEKDAYS = ["Lunes", "Martes", "Miércoles", "Jueves", "Viernes", "Sábado", "Domingo"];
+
+/** Shared by every IP list: who is a repeat offender, which IPs are already allowed, and how to allow one. */
+const SecCtx = createContext<{ offenders: Map<string, number>; allowed: Set<string>; allow: (ip: string, days: number | null) => Promise<void> }>({
+  offenders: new Map(), allowed: new Set(), allow: async () => {},
+});
+
+function AllowIpButton({ ip }: { ip: string }) {
+  const { allowed, allow } = useContext(SecCtx);
+  const [open, setOpen] = useState(false);
+  const [busy, setBusy] = useState(false);
+  if (allowed.has(ip)) return <span className="text-[11px] text-green-600 dark:text-green-400">permitida</span>;
+  const go = async (days: number | null) => { setBusy(true); try { await allow(ip, days); } finally { setBusy(false); setOpen(false); } };
+  return open ? (
+    <span className="inline-flex gap-1 text-[11px] whitespace-nowrap">
+      <button type="button" disabled={busy} className="text-accent" onClick={() => go(7)}>7 días</button>·
+      <button type="button" disabled={busy} className="text-accent" onClick={() => go(30)}>30 días</button>·
+      <button type="button" disabled={busy} className="text-accent" onClick={() => go(null)}>siempre</button>·
+      <button type="button" className="text-gray-400" onClick={() => setOpen(false)}>✕</button>
+    </span>
+  ) : (
+    <button type="button" className="text-[11px] text-accent whitespace-nowrap" onClick={() => setOpen(true)}
+            title="Es tráfico conocido: no tenerla en cuenta en las anomalías">Permitir</button>
+  );
+}
 
 const n = (v: number) => v.toLocaleString("es-AR");
 const pct = (v: number) => `${(v * 100).toLocaleString("es-AR", { maximumFractionDigits: 1 })}%`;
@@ -100,19 +134,21 @@ function IpList({ ips }: { ips: NonNullable<SecurityAnomaly["evidence"]["ips"]> 
       <table className="w-full text-xs">
         <thead className="text-gray-400 text-left">
           <tr><th className="py-1 pr-3 font-medium">IP</th><th className="pr-3 font-medium">País</th>
-            <th className="pr-3 font-medium text-right">Req.</th><th className="pr-3 font-medium">Detalle</th></tr>
+            <th className="pr-3 font-medium text-right">Req.</th><th className="pr-3 font-medium">Detalle</th><th /></tr>
         </thead>
         <tbody>
           {ips.slice(0, 10).map((ip) => (
             <tr key={ip.ip} className="border-t border-gray-100 dark:border-navy-700 align-top">
-              <td className="py-1 pr-3 font-mono whitespace-nowrap">{ip.ip}</td>
+              <td className="py-1 pr-3 font-mono whitespace-nowrap">{ip.ip}<OffenderBadge ip={ip.ip} /></td>
               <td className="pr-3 whitespace-nowrap">{ip.country ? `${flag(ip.country)} ${ip.country}` : "—"}</td>
               <td className="pr-3 text-right tabular-nums">{ip.requests != null ? n(ip.requests) : "—"}</td>
               <td className="pr-3 text-gray-500 dark:text-gray-400">
                 {[ip.distinct_ids ? `${ip.distinct_ids} IDs` : "", ip.peak_rpm ? `pico ${ip.peak_rpm}/min` : "",
-                  ip.paths?.length ? ip.paths.slice(0, 4).join(" · ") : "", ip.label || ip.user_agent?.slice(0, 60) || ""]
+                  ip.paths?.length ? ip.paths.slice(0, 4).join(" · ") : "", (ip as { integrator?: string }).integrator
+                    ? `UA de ${(ip as { integrator?: string }).integrator}` : "", ip.label || ip.user_agent?.slice(0, 60) || ""]
                   .filter(Boolean).join(" — ")}
               </td>
+              <td className="text-right"><AllowIpButton ip={ip.ip} /></td>
             </tr>
           ))}
         </tbody>
@@ -121,9 +157,30 @@ function IpList({ ips }: { ips: NonNullable<SecurityAnomaly["evidence"]["ips"]> 
   );
 }
 
+function OffenderBadge({ ip }: { ip: string }) {
+  const count = useContext(SecCtx).offenders.get(ip);
+  if (!count) return null;
+  return <span title={`Aparece en ${count} incidentes de los últimos 30 días`}
+               className="ml-1.5 text-[10px] rounded-full bg-red-500 text-white px-1.5 py-px font-sans">×{count}</span>;
+}
+
+function UaList({ uas }: { uas: { user_agent: string; label?: string | null; requests: number }[] }) {
+  return (
+    <ul className="text-xs space-y-1">
+      {uas.map((u) => (
+        <li key={u.user_agent} className="flex gap-3 justify-between border-t border-gray-100 dark:border-navy-700 pt-1">
+          <span className="font-mono break-all text-gray-600 dark:text-gray-300">{u.user_agent || "(sin User-Agent)"}</span>
+          <span className="tabular-nums shrink-0">{n(u.requests)}</span>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
 function AnomalyItem({ a }: { a: SecurityAnomaly }) {
   const [open, setOpen] = useState(false);
   const ips = a.evidence.ips ?? [];
+  const uas = (a.evidence.user_agents as { user_agent: string; label?: string | null; requests: number }[] | undefined) ?? [];
   return (
     <li className="rounded-xl border border-gray-200 dark:border-navy-700 px-3 py-2.5">
       <div className="flex items-start gap-2">
@@ -132,13 +189,13 @@ function AnomalyItem({ a }: { a: SecurityAnomaly }) {
           <p className="text-sm font-medium text-gray-900 dark:text-white">{a.title}</p>
           <p className="text-xs text-gray-500 dark:text-gray-400">{a.detail}</p>
         </div>
-        {ips.length > 0 && (
+        {(ips.length > 0 || uas.length > 0) && (
           <button type="button" onClick={() => setOpen((o) => !o)} className="text-xs text-accent shrink-0">
-            {open ? "Ocultar" : `${ips.length} IP${ips.length > 1 ? "s" : ""}`}
+            {open ? "Ocultar" : ips.length ? `${ips.length} IP${ips.length > 1 ? "s" : ""}` : `${uas.length} cliente${uas.length > 1 ? "s" : ""}`}
           </button>
         )}
       </div>
-      {open && <div className="mt-2"><IpList ips={ips} /></div>}
+      {open && <div className="mt-2 space-y-2"><IpList ips={ips} />{uas.length > 0 && <UaList uas={uas} />}</div>}
     </li>
   );
 }
@@ -198,6 +255,10 @@ function EndpointCard({ e, windowMin }: { e: SecurityEndpoint; windowMin: number
       {e.anomalies && (e.anomalies.length
         ? <ul className="space-y-2">{e.anomalies.map((a) => <AnomalyItem key={a.kind} a={a} />)}</ul>
         : l && <p className="text-sm text-green-600 dark:text-green-400">Sin anomalías en esta revisión.</p>)}
+      {l && (l.allowed_requests ?? 0) > 0 && (
+        <p className="text-xs text-gray-400">{n(l.allowed_requests ?? 0)} requests de IPs/User-Agents permitidos no se tuvieron en cuenta.</p>)}
+      {e.baseline && <p className="text-xs text-gray-400">Historia para comparar: {e.baseline.samples} h a esta misma hora
+        {(e.baseline as { ua_hours?: number }).ua_hours != null && ` · ${(e.baseline as { ua_hours?: number }).ua_hours} h con clientes (User-Agents)`}</p>}
       {e.hours_error && <p className="text-xs text-gray-400">No se pudo guardar la historia horaria: {e.hours_error}</p>}
     </Card>
   );
@@ -268,6 +329,13 @@ function IncidentsTab({ onChange }: { onChange: () => void }) {
   const act = async (id: number, status: SecurityIncident["status"]) => {
     try { await updateSecurityIncident(id, status); load(); onChange(); } catch (e) { setErr(extractError(e)); }
   };
+  const mute = async (i: SecurityIncident) => {
+    if (!window.confirm(`¿Silenciar "${ANOMALY_KINDS[i.kind] ?? i.kind}" en ${i.endpoint_label} durante 7 días? El incidente se resuelve.`)) return;
+    try {
+      await addSecurityAllow({ type: "kind", value: i.kind, endpoint_key: i.endpoint_key, days: 7, note: i.title });
+      await updateSecurityIncident(i.id, "resolved"); load(); onChange();
+    } catch (e) { setErr(extractError(e)); }
+  };
   return (
     <div className="space-y-4">
       <div className="flex gap-2">
@@ -302,7 +370,11 @@ function IncidentsTab({ onChange }: { onChange: () => void }) {
                     </button>
                     {i.status === "open" && <button type="button" className="btn-secondary !py-1 !px-2.5 text-xs" onClick={() => act(i.id, "ack")}>Visto</button>}
                     {i.status !== "resolved"
-                      ? <button type="button" className="btn-secondary !py-1 !px-2.5 text-xs" onClick={() => act(i.id, "resolved")}>Resolver</button>
+                      ? <>
+                          <button type="button" className="btn-secondary !py-1 !px-2.5 text-xs" onClick={() => act(i.id, "resolved")}>Resolver</button>
+                          <button type="button" className="btn-secondary !py-1 !px-2.5 text-xs" onClick={() => mute(i)}
+                                  title="Falso positivo: no volver a alertar este tipo en este endpoint por 7 días">Silenciar</button>
+                        </>
                       : <button type="button" className="btn-secondary !py-1 !px-2.5 text-xs" onClick={() => act(i.id, "open")}>Reabrir</button>}
                   </div>
                 </div>
@@ -310,12 +382,104 @@ function IncidentsTab({ onChange }: { onChange: () => void }) {
                   <div className="mt-3 space-y-2">
                     <p className="text-sm text-gray-600 dark:text-gray-300">{i.detail}</p>
                     <IpList ips={i.evidence.ips ?? []} />
+                    {Array.isArray(i.evidence.user_agents) && <UaList uas={i.evidence.user_agents as { user_agent: string; requests: number }[]} />}
                   </div>
                 )}
               </li>
             ))}
           </ul>
         )}
+    </div>
+  );
+}
+
+function OffendersTab({ rows, onReload }: { rows: SecurityOffender[] | null; onReload: () => void }) {
+  useEffect(() => { onReload(); }, [onReload]);
+  if (!rows) return <p className="text-sm text-gray-400">Cargando…</p>;
+  return (
+    <div className="space-y-3">
+      <p className="text-sm text-gray-500 dark:text-gray-400">
+        IPs que aparecen en 2 o más incidentes, o en más de un endpoint, en los últimos 30 días. Son las candidatas a bloquear en Cloudflare
+        (Security → WAF → Tools → IP Access Rules), salvo que sean de un integrador.
+      </p>
+      {!rows.length ? <Notice>No hay IPs reincidentes.</Notice> : (
+        <div className="card overflow-x-auto">
+          <table className="w-full text-sm">
+            <thead className="text-xs text-gray-400 text-left">
+              <tr><th className="py-2 px-3 font-medium">IP</th><th className="px-3 font-medium">País</th>
+                <th className="px-3 font-medium text-right">Incidentes</th><th className="px-3 font-medium">Endpoints</th>
+                <th className="px-3 font-medium">Tipos</th><th className="px-3 font-medium">Última vez</th><th /></tr>
+            </thead>
+            <tbody>
+              {rows.map((o) => (
+                <tr key={o.ip} className="border-t border-gray-100 dark:border-navy-700 align-top">
+                  <td className="py-2 px-3 font-mono whitespace-nowrap">
+                    {o.ip}
+                    {o.integrator && <p className="font-sans text-xs text-accent">IP de {o.integrator}</p>}
+                    {o.user_agent && <p className="font-sans text-xs text-gray-400 max-w-[18rem] truncate" title={o.user_agent}>{o.user_agent}</p>}
+                  </td>
+                  <td className="px-3 whitespace-nowrap">{o.country ? `${flag(o.country)} ${o.country}` : "—"}</td>
+                  <td className="px-3 text-right tabular-nums"><span className="inline-flex items-center gap-1.5">{o.incidents}<SevBadge s={o.worst} /></span></td>
+                  <td className="px-3 text-xs">{o.endpoints.join(", ")}</td>
+                  <td className="px-3 text-xs">{o.kinds.map((k) => ANOMALY_KINDS[k] ?? k).join(", ")}</td>
+                  <td className="px-3 text-xs whitespace-nowrap">{when(o.last_seen)}</td>
+                  <td className="px-3 text-right"><AllowIpButton ip={o.ip} /></td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function SuggestedRule({ zoneId, r, onApplied }: { zoneId: string; r: ZonePosture["suggested_rules"][number]; onApplied: () => void }) {
+  const [threshold, setThreshold] = useState(r.current_threshold ?? 30);
+  const [busy, setBusy] = useState(false);
+  const [msg, setMsg] = useState<{ tone: "info" | "error"; text: string } | null>(null);
+  const [preview, setPreview] = useState(false);
+  const apply = async () => {
+    const what = r.kind === "geo" ? "un Managed Challenge a quien venga de fuera de los países operados"
+      : `un bloqueo de 10 s a la IP que pase ${threshold} requests en 10 s`;
+    if (!window.confirm(`Se va a crear/actualizar en Cloudflare la regla "${String(r.rule.description)}": ${what}. Las demás reglas no se tocan. ¿Seguir?`)) return;
+    setBusy(true); setMsg(null);
+    try {
+      await applyPostureRule({ zone_id: zoneId, kind: r.kind, threshold });
+      setMsg({ tone: "info", text: "Regla aplicada en Cloudflare." }); onApplied();
+    } catch (e) { setMsg({ tone: "error", text: extractError(e) }); } finally { setBusy(false); }
+  };
+  const rule = r.kind === "ratelimit"
+    ? { ...r.rule, ratelimit: { ...(r.rule.ratelimit as Record<string, unknown>), requests_per_period: threshold } } : r.rule;
+  return (
+    <div className="rounded-xl border border-gray-200 dark:border-navy-700 p-3 space-y-1.5">
+      <div className="flex items-start justify-between gap-3">
+        <div>
+          <p className="text-sm font-medium text-gray-900 dark:text-white">
+            {r.kind === "ratelimit" ? `Límite de ${threshold} requests cada 10 s por IP` : r.title}
+            {r.state === "applied" && <span className="ml-2 text-xs text-green-600 dark:text-green-400">✓ aplicada</span>}
+            {r.state === "outdated" && <span className="ml-2 text-xs text-orange-500">aplicada, pero distinta a la sugerida</span>}
+          </p>
+          <p className="text-xs text-gray-500 dark:text-gray-400">{r.where}</p>
+        </div>
+        <Copy text={r.expression} />
+      </div>
+      <pre className="text-xs font-mono bg-gray-50 dark:bg-navy-900 rounded-lg p-2 whitespace-pre-wrap break-all">{r.expression}</pre>
+      {r.note && <p className="text-xs text-gray-500 dark:text-gray-400">{r.note}</p>}
+      <div className="flex items-center gap-2 flex-wrap pt-1">
+        {r.kind === "ratelimit" && (
+          <label className="text-xs text-gray-500 flex items-center gap-1.5">Umbral
+            <input type="number" min={2} max={10000} value={threshold} onChange={(e) => setThreshold(Number(e.target.value) || 30)}
+                   className="field !py-1 !w-20" />
+          </label>
+        )}
+        <button type="button" className="btn-primary !py-1.5 text-sm" onClick={apply} disabled={busy || r.state === "applied" && r.kind === "geo"}>
+          {busy ? "Aplicando…" : r.state ? "Actualizar en Cloudflare" : "Aplicar en Cloudflare"}
+        </button>
+        <button type="button" className="text-xs text-accent" onClick={() => setPreview((p) => !p)}>{preview ? "Ocultar" : "Ver"} lo que se envía</button>
+      </div>
+      {preview && <pre className="text-xs font-mono bg-gray-50 dark:bg-navy-900 rounded-lg p-2 whitespace-pre-wrap break-all">{JSON.stringify(rule, null, 2)}</pre>}
+      {msg && <Notice tone={msg.tone}>{msg.text}</Notice>}
     </div>
   );
 }
@@ -359,19 +523,11 @@ function PostureTab() {
           {z.suggested_rules.length > 0 && (
             <div className="space-y-3">
               <p className="text-xs font-semibold uppercase text-gray-500 dark:text-gray-400">Reglas sugeridas</p>
-              {z.suggested_rules.map((r) => (
-                <div key={r.kind} className="rounded-xl border border-gray-200 dark:border-navy-700 p-3 space-y-1.5">
-                  <div className="flex items-start justify-between gap-3">
-                    <div>
-                      <p className="text-sm font-medium text-gray-900 dark:text-white">{r.title}</p>
-                      <p className="text-xs text-gray-500 dark:text-gray-400">{r.where}</p>
-                    </div>
-                    <Copy text={r.expression} />
-                  </div>
-                  <pre className="text-xs font-mono bg-gray-50 dark:bg-navy-900 rounded-lg p-2 whitespace-pre-wrap break-all">{r.expression}</pre>
-                  {r.note && <p className="text-xs text-gray-500 dark:text-gray-400">{r.note}</p>}
-                </div>
-              ))}
+              <p className="text-xs text-gray-400">
+                &quot;Aplicar&quot; crea o actualiza solo las reglas &quot;[Deploy WM] …&quot; de la zona. El token de Cloudflare necesita el permiso
+                Zone → Zone WAF → Edit; sin él, copiá la expresión y creala a mano.
+              </p>
+              {z.suggested_rules.map((r) => <SuggestedRule key={r.kind} zoneId={z.zone_id} r={r} onApplied={() => load(true)} />)}
             </div>
           )}
         </Card>
@@ -420,7 +576,93 @@ function WatchedRow({ e, onSaved }: { e: SecurityEndpoint; onSaved: () => void }
   );
 }
 
-function ConfigTab({ endpoints, onChange }: { endpoints: SecurityEndpoint[]; onChange: () => void }) {
+function AllowCard({ endpoints, rules, onChange }: { endpoints: SecurityEndpoint[]; rules: SecurityAllowRule[]; onChange: () => void }) {
+  const [type, setType] = useState<AllowType>("ip");
+  const [value, setValue] = useState("");
+  const [key, setKey] = useState("");
+  const [days, setDays] = useState("");
+  const [note, setNote] = useState("");
+  const [err, setErr] = useState("");
+  const label = (k: string | null) => !k ? "Todos" : endpoints.find((e) => e.key === k)?.label || k;
+  const add = async () => {
+    try {
+      await addSecurityAllow({ type, value, endpoint_key: key || null, note, days: days ? Number(days) : null });
+      setValue(""); setNote(""); setErr(""); onChange();
+    } catch (e) { setErr(extractError(e)); }
+  };
+  const remove = async (id: number) => {
+    try { await deleteSecurityAllow(id); onChange(); } catch (e) { setErr(extractError(e)); }
+  };
+  return (
+    <Card title={<><h3 className="font-semibold text-gray-900 dark:text-white">Tráfico conocido y silenciados</h3>
+      <p className="text-xs text-gray-500 dark:text-gray-400">
+        IPs y User-Agents que no cuentan en las anomalías (monitoreo, pruebas de carga, oficinas) y tipos de alerta silenciados.
+        Las IPs de integradores ya se tienen en cuenta solas.
+      </p></>}>
+      {err && <Notice tone="error">{err}</Notice>}
+      {rules.length > 0 && (
+        <ul className="divide-y divide-gray-100 dark:divide-navy-700 text-sm">
+          {rules.map((r) => {
+            const expired = r.expires_at && new Date(r.expires_at) < new Date();
+            return (
+              <li key={r.id} className={`py-2 flex items-start gap-3 ${expired ? "opacity-50" : ""}`}>
+                <span className="text-xs rounded-full bg-gray-100 dark:bg-navy-700 px-2 py-px shrink-0">{ALLOW_LABEL[r.type]}</span>
+                <div className="min-w-0 flex-1">
+                  <p className="font-mono text-xs break-all">{r.type === "kind" ? ANOMALY_KINDS[r.value] ?? r.value : r.value}</p>
+                  <p className="text-xs text-gray-400">
+                    {label(r.endpoint_key)} · {r.expires_at ? `${expired ? "venció" : "hasta"} ${when(r.expires_at)}` : "sin vencimiento"}
+                    {r.note && ` · ${r.note}`} · {r.created_by}
+                  </p>
+                </div>
+                <button type="button" className="btn-secondary !py-1 !px-2 text-xs" onClick={() => remove(r.id)}>Quitar</button>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+      <div className="grid gap-2 md:grid-cols-[10rem_1fr_12rem_8rem] md:items-end">
+        <div>
+          <label className="field-label">Tipo</label>
+          <select className="field" value={type} onChange={(e) => { setType(e.target.value as AllowType); setValue(""); }}>
+            {(Object.keys(ALLOW_LABEL) as AllowType[]).map((t) => <option key={t} value={t}>{ALLOW_LABEL[t]}</option>)}
+          </select>
+        </div>
+        <div>
+          <label className="field-label">Valor</label>
+          {type === "kind" ? (
+            <select className="field" value={value} onChange={(e) => setValue(e.target.value)}>
+              <option value="">Elegí…</option>
+              {Object.entries(ANOMALY_KINDS).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
+            </select>
+          ) : (
+            <input className="field" value={value} onChange={(e) => setValue(e.target.value)}
+                   placeholder={type === "ip" ? "203.0.113.7" : "UptimeRobot (distingue mayúsculas)"} />
+          )}
+        </div>
+        <div>
+          <label className="field-label">Endpoint</label>
+          <select className="field" value={key} onChange={(e) => setKey(e.target.value)}>
+            <option value="">Todos</option>
+            {endpoints.map((e) => <option key={e.key} value={e.key}>{e.label || e.url}</option>)}
+          </select>
+        </div>
+        <div>
+          <label className="field-label">Días</label>
+          <input type="number" min={1} max={365} className="field" value={days} onChange={(e) => setDays(e.target.value)} placeholder="Siempre" />
+        </div>
+      </div>
+      <div className="flex gap-2">
+        <input className="field" value={note} onChange={(e) => setNote(e.target.value)} placeholder="Nota (opcional): por qué" />
+        <button type="button" className="btn-primary !py-2 shrink-0" onClick={add} disabled={!value.trim()}>Agregar</button>
+      </div>
+    </Card>
+  );
+}
+
+function ConfigTab({ endpoints, onChange, allowRules, onAllowChange }: {
+  endpoints: SecurityEndpoint[]; onChange: () => void; allowRules: SecurityAllowRule[]; onAllowChange: () => void;
+}) {
+  const [digest, setDigest] = useState("");
   const [cfg, setCfg] = useState<SecurityConfig | null>(null);
   const [countries, setCountries] = useState("");
   const [msg, setMsg] = useState<{ tone: "info" | "error"; text: string } | null>(null);
@@ -443,6 +685,13 @@ function ConfigTab({ endpoints, onChange }: { endpoints: SecurityEndpoint[]; onC
   };
   const test = async () => {
     try { await testSecurityNotify(); setMsg({ tone: "info", text: "Mensaje de prueba enviado." }); }
+    catch (e) { setMsg({ tone: "error", text: extractError(e) }); }
+  };
+  const preview = async () => {
+    try { setDigest(await getSecurityDigestPreview()); } catch (e) { setMsg({ tone: "error", text: extractError(e) }); }
+  };
+  const testDigest = async () => {
+    try { await testSecurityDigest(); setMsg({ tone: "info", text: "Resumen enviado a Google Chat." }); }
     catch (e) { setMsg({ tone: "error", text: extractError(e) }); }
   };
   const add = async () => {
@@ -490,6 +739,34 @@ function ConfigTab({ endpoints, onChange }: { endpoints: SecurityEndpoint[]; onC
         </div>
       </Card>
 
+      <Card title={<><h3 className="font-semibold text-gray-900 dark:text-white">Resumen semanal</h3>
+        <p className="text-xs text-gray-500 dark:text-gray-400">Al mismo webhook: incidentes de la semana, IPs reincidentes y puntaje de postura.</p></>}>
+        <label className="flex items-center gap-2 text-sm">
+          <input type="checkbox" checked={cfg.digest_enabled} onChange={(e) => setCfg({ ...cfg, digest_enabled: e.target.checked })} />
+          Enviar el resumen semanal a Google Chat
+        </label>
+        <div className="grid gap-4 grid-cols-2 md:max-w-md">
+          <div>
+            <label className="field-label">Día</label>
+            <select className="field" value={cfg.digest_weekday} onChange={(e) => setCfg({ ...cfg, digest_weekday: Number(e.target.value) })}>
+              {WEEKDAYS.map((d, i) => <option key={d} value={i}>{d}</option>)}
+            </select>
+          </div>
+          <div>
+            <label className="field-label">Hora (UTC)</label>
+            <input type="time" className="field" value={cfg.digest_time} onChange={(e) => setCfg({ ...cfg, digest_time: e.target.value })} />
+          </div>
+        </div>
+        <div className="flex gap-2 flex-wrap">
+          <button type="button" className="btn-primary" onClick={save}>Guardar</button>
+          <button type="button" className="btn-secondary" onClick={preview}>Vista previa</button>
+          <button type="button" className="btn-secondary" onClick={testDigest} disabled={!cfg.webhook_url}>Enviar ahora</button>
+        </div>
+        {digest && <pre className="text-xs bg-gray-50 dark:bg-navy-900 rounded-lg p-3 whitespace-pre-wrap">{digest}</pre>}
+      </Card>
+
+      <AllowCard endpoints={endpoints} rules={allowRules} onChange={onAllowChange} />
+
       <Card title={<><h3 className="font-semibold text-gray-900 dark:text-white">URLs vigiladas</h3>
         <p className="text-xs text-gray-500 dark:text-gray-400">Las mismas que en Admin → Cloudflare. El tipo ajusta los umbrales; los países por URL reemplazan a los generales.</p></>}>
         <ul className="divide-y divide-gray-100 dark:divide-navy-700">
@@ -532,8 +809,26 @@ export default function SecurityPage() {
   };
   const badge = useMemo(() => data?.open_incidents ?? 0, [data]);
 
+  const [offenders, setOffenders] = useState<SecurityOffender[] | null>(null);
+  const [allowRules, setAllowRules] = useState<SecurityAllowRule[]>([]);
+  const loadOffenders = useCallback(() => { getSecurityOffenders(30).then(setOffenders).catch(() => {}); }, []);
+  const loadAllow = useCallback(() => { getSecurityAllow().then(setAllowRules).catch(() => {}); }, []);
+  useEffect(() => { loadOffenders(); loadAllow(); }, [loadOffenders, loadAllow]);
+  const ctx = useMemo(() => {
+    const now = new Date();
+    return {
+      offenders: new Map((offenders ?? []).map((o) => [o.ip, o.incidents])),
+      allowed: new Set(allowRules.filter((r) => r.type === "ip" && (!r.expires_at || new Date(r.expires_at) > now)).map((r) => r.value)),
+      allow: async (ip: string, days: number | null) => {
+        try { await addSecurityAllow({ type: "ip", value: ip, days, note: "Permitida desde una lista" }); loadAllow(); loadOffenders(); }
+        catch (e) { setErr(extractError(e)); }
+      },
+    };
+  }, [offenders, allowRules, loadAllow, loadOffenders]);
+
   return (
     <AuthGuard allowedRoles={["admin"]} wide>
+      <SecCtx.Provider value={ctx}>
       <div className="space-y-6">
         <div>
           <h1 className="text-2xl font-bold text-gray-900 dark:text-white mb-1">Seguridad</h1>
@@ -553,11 +848,13 @@ export default function SecurityPage() {
         </div>
         {err && <Notice tone="error">{err}</Notice>}
         {tab === "anomalies" && (data ? <AnomaliesTab data={data} onCheck={check} /> : !err && <p className="text-sm text-gray-400">Cargando…</p>)}
-        {tab === "incidents" && <IncidentsTab onChange={load} />}
+        {tab === "incidents" && <IncidentsTab onChange={() => { load(); loadOffenders(); }} />}
+        {tab === "offenders" && <OffendersTab rows={offenders} onReload={loadOffenders} />}
         {tab === "posture" && <PostureTab />}
         {tab === "investigate" && <EndpointSecurity />}
-        {tab === "config" && (data ? <ConfigTab endpoints={data.endpoints} onChange={load} /> : null)}
+        {tab === "config" && (data ? <ConfigTab endpoints={data.endpoints} onChange={load} allowRules={allowRules} onAllowChange={loadAllow} /> : null)}
       </div>
+      </SecCtx.Provider>
     </AuthGuard>
   );
 }

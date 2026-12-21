@@ -16,6 +16,7 @@ now with `kind` (login|payments|api|public) and optional per-URL `countries`.
 from __future__ import annotations
 
 import json
+import re
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
@@ -28,7 +29,8 @@ from app.api.deps import get_current_user, require_admin
 from app.api.endpoints.cloudflare import _save_watched, _watched, get_cf_creds
 from app.db.base import SessionLocal, get_db
 from app.models.integration_config import IntegrationConfig
-from app.models.security import SecurityEndpointHour, SecurityIncident
+from app.models.integrator import Integrator
+from app.models.security import SecurityAllowRule, SecurityEndpointHour, SecurityIncident
 from app.services import cloudflare_service as cf
 from app.services import endpoint_security as es
 from app.services import security_anomalies as sa
@@ -44,6 +46,7 @@ HISTORY_KEEP_DAYS = 35
 INGEST_LAG = timedelta(minutes=10)   # Cloudflare analytics can arrive a few minutes late
 
 _run_lock = threading.Lock()
+_backfilled: set[str] = set()     # endpoint keys whose history was already pulled back this process
 _state: dict = {"running": False, "checked_at": None, "endpoints": {}, "scanners": [], "error": None}
 
 
@@ -55,6 +58,9 @@ class SecurityConfig(BaseModel):
     webhook_url: str = ""
     min_severity: str = "medium"
     base_url: str = ""
+    digest_enabled: bool = False
+    digest_weekday: int = 0          # 0 = Monday
+    digest_time: str = "12:00"       # HH:MM UTC
 
 
 def load_config(db: Session) -> SecurityConfig:
@@ -80,6 +86,8 @@ def save_config(payload: SecurityConfig, db: Session = Depends(get_db)):
         raise HTTPException(422, "Indicá al menos un país")
     if payload.min_severity not in sa.SEVERITIES:
         raise HTTPException(422, "Severidad inválida")
+    if not 0 <= payload.digest_weekday <= 6 or not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", payload.digest_time):
+        raise HTTPException(422, "Día u hora del resumen inválidos (HH:MM UTC)")
     payload.webhook_url = payload.webhook_url.strip()
     if payload.webhook_url and not payload.webhook_url.startswith("https://chat.googleapis.com/"):
         raise HTTPException(422, "El webhook tiene que ser de Google Chat (https://chat.googleapis.com/…)")
@@ -89,6 +97,8 @@ def save_config(payload: SecurityConfig, db: Session = Depends(get_db)):
     else:
         db.add(IntegrationConfig(key=CONFIG_KEY, value=payload.model_dump_json()))
     db.commit()
+    from app.scheduler import rebuild_security_digest_job
+    rebuild_security_digest_job(payload)
     return payload
 
 
@@ -127,6 +137,26 @@ def update_watched(payload: WatchedUpdate, db: Session = Depends(get_db)):
     return _watched(db)
 
 
+# ── Integrators and allowlist ─────────────────────────────────────────────────
+
+def integrators_brief(db: Session) -> list[dict]:
+    rows = db.query(Integrator).filter(Integrator.active.is_(True)).all()
+    return [{"id": i.id, "name": i.name, "ips": [x.ip for x in i.ips], "patterns": [u.pattern for u in i.user_agents]}
+            for i in rows]
+
+
+def _allow_out(r: SecurityAllowRule) -> dict:
+    return {"id": r.id, "type": r.type, "value": r.value, "endpoint_key": r.endpoint_key, "note": r.note,
+            "expires_at": cf._iso(_as_utc(r.expires_at)) if r.expires_at else None, "created_by": r.created_by,
+            "created_at": cf._iso(_as_utc(r.created_at))}
+
+
+def allow_rules(db: Session) -> list[dict]:
+    return [{"type": r.type, "value": r.value, "endpoint_key": r.endpoint_key,
+             "expires_at": _as_utc(r.expires_at) if r.expires_at else None}
+            for r in db.query(SecurityAllowRule).all()]
+
+
 # ── Cloudflare fetches (no DB) ────────────────────────────────────────────────
 
 _HOURS_QUERY = """query($z:String!,$f:ZoneHttpRequestsAdaptiveGroupsFilter_InputObject!){viewer{zones(filter:{zoneTag:$z}){
@@ -146,6 +176,32 @@ def _zone_for(creds: dict, host: str) -> dict:
     if not zone:
         raise ValueError(f"Ninguna zona de Cloudflare contiene '{host}'")
     return zone
+
+
+def backfill(db: Session, creds: dict, w: dict, history: dict[datetime, dict], now: datetime) -> int:
+    """Pulls up to BACKFILL_HOURS of past hours that aren't stored, one day per query, newest
+    first, stopping at the first day the plan refuses (that is where its retention ends).
+    Runs once per endpoint and process. Returns the hours stored."""
+    if w["key"] in _backfilled:
+        return 0
+    _backfilled.add(w["key"])
+    top = now.replace(minute=0, second=0, microsecond=0) - timedelta(hours=23)
+    stored = 0
+    end = top
+    zone = _zone_for(creds, w["host"])
+    while end > top - timedelta(hours=sa.BACKFILL_HOURS - 24):
+        start = end - timedelta(hours=24)
+        if all(history.get(start + timedelta(hours=i), {}).get("complete") for i in range(24)):
+            end = start
+            continue
+        d = cf._graphql(creds["api_token"], _HOURS_QUERY,
+                        {"z": zone["id"], "f": es._filter(w["host"], w["path_prefix"] + "%", start, end)})
+        if d.get("errors") or not d.get("data"):
+            break
+        _store_hours(db, w["key"], sa.compact_hours(d["data"]["viewer"]["zones"][0]), start, now, end)
+        stored += 24
+        end = start
+    return stored
 
 
 def fetch_hours(creds: dict, w: dict, start: datetime, end: datetime) -> dict[str, dict]:
@@ -182,11 +238,13 @@ def _history(db: Session, key: str, since: datetime) -> dict[datetime, dict]:
     return {_as_utc(r.hour): {**json.loads(r.data), "complete": r.complete} for r in rows}
 
 
-def _store_hours(db: Session, key: str, hours: dict[str, dict], start: datetime, now: datetime) -> None:
+def _store_hours(db: Session, key: str, hours: dict[str, dict], start: datetime, now: datetime,
+                 end: datetime | None = None) -> None:
+    """Upserts [start, end) (default: up to the current hour); hours with no rows are stored as 0."""
     existing = {_as_utc(r.hour): r for r in db.query(SecurityEndpointHour)
                 .filter(SecurityEndpointHour.endpoint_key == key, SecurityEndpointHour.hour >= start).all()}
     h = start
-    top = now.replace(minute=0, second=0, microsecond=0)
+    top = now.replace(minute=0, second=0, microsecond=0) if end is None else end - timedelta(hours=1)
     while h <= top:
         data = hours.get(cf._iso(h)) or {"requests": 0, "countries": {}, "status": {}, "scripted": 0}
         complete = h + timedelta(hours=1) <= now - INGEST_LAG
@@ -257,6 +315,8 @@ def run_checks() -> dict:
             return _state
         now = sa.now_utc().replace(second=0, microsecond=0)
         since = now - timedelta(days=sa.BASELINE_DAYS + 1)
+        integ = integrators_brief(db)
+        allow = allow_rules(db)
         histories = {w["key"]: _history(db, w["key"], since) for w in watched}
         starts = {w["key"]: sa.hours_to_fetch({h: d["complete"] for h, d in histories[w["key"]].items()}, now) for w in watched}
 
@@ -290,19 +350,31 @@ def run_checks() -> dict:
             r = fetched[w["key"]]
             if "hours" in r:
                 _store_hours(db, w["key"], r["hours"], starts[w["key"]], now)
-                histories[w["key"]] = _history(db, w["key"], since)
+            if w["key"] not in _backfilled:
+                try:
+                    backfill(db, creds, w, histories[w["key"]], now)
+                except Exception as e:
+                    print(f"[security] backfill {w['key']} failed: {e}")
+            histories[w["key"]] = _history(db, w["key"], since)
             expected = w.get("countries") or cfg.countries
             entry = {"checked_at": cf._iso(now), "error": r.get("error"), "hours_error": r.get("hours_error"),
                      "countries": expected, "anomalies": []}
             if "live" in r:
+                rules = sa.active_allow(allow, now, w["key"])
+                live = sa.apply_allow_to_live(r["live"], rules)
                 base = sa.baseline({h: d for h, d in histories[w["key"]].items() if d["complete"]}, now)
-                anomalies = sa.detect(r["live"], expected, base, w.get("kind") or "public", WINDOW)
-                entry.update(live=_live_summary(r["live"], expected), baseline=base, anomalies=anomalies)
+                anomalies = sa.apply_allow_to_anomalies(
+                    sa.detect(live, expected, base, w.get("kind") or "public", WINDOW, integ), rules)
+                entry.update(live={**_live_summary(live, expected), "allowed_requests": live.get("allowed_requests", 0)},
+                             baseline={k: v for k, v in base.items() if k != "uas_seen"}, anomalies=anomalies)
                 if cfg.enabled:
                     for a in anomalies:
                         _record(db, cfg, w["key"], w.get("label") or w["url"], a, now)
             endpoints[w["key"]] = entry
         for s in scans:
+            if s.get("anomaly"):
+                kept = sa.apply_allow_to_anomalies([s["anomaly"]], sa.active_allow(allow, now, s["host"]))
+                s["anomaly"] = kept[0] if kept else None
             if s.get("anomaly") and cfg.enabled:
                 _record(db, cfg, s["host"], f"{s['host']} (todo el sitio)", s["anomaly"], now)
 
@@ -433,10 +505,150 @@ def get_posture(refresh: bool = False, db: Session = Depends(get_db)):
     if not creds:
         raise HTTPException(400, "Cloudflare no está configurado")
     cfg = load_config(db)
-    hosts: dict[str, list[str]] = {}
-    for w in _watched(db):
-        hosts.setdefault(w["host"], []).append(w["path_prefix"])
     try:
-        return posture.get_posture(creds["account_id"], creds["api_token"], hosts, cfg.countries, refresh)
+        return posture.get_posture(creds["account_id"], creds["api_token"], _watched(db), cfg.countries,
+                                   _integrator_ips(db), refresh)
     except Exception as e:
         raise HTTPException(502, f"Cloudflare: {str(e)[:200]}")
+
+
+def _integrator_ips(db: Session) -> list[str]:
+    return sorted({ip for i in integrators_brief(db) for ip in i["ips"]})
+
+
+class ApplyRule(BaseModel):
+    zone_id: str
+    kind: str                 # geo | ratelimit
+    threshold: int = 30       # rate limit: requests per 10 s per IP
+
+
+@router.post("/posture/apply")
+def apply_posture_rule(payload: ApplyRule, db: Session = Depends(get_db)):
+    """Writes OUR rule into the zone (only rules described "[Deploy WM] …" are touched)."""
+    creds = get_cf_creds(db)
+    if not creds:
+        raise HTTPException(400, "Cloudflare no está configurado")
+    if payload.kind not in posture.PHASES:
+        raise HTTPException(422, "Tipo de regla inválido")
+    if not 2 <= payload.threshold <= 10000:
+        raise HTTPException(422, "Umbral inválido")
+    try:
+        return posture.apply_rule(creds["account_id"], creds["api_token"], _watched(db), load_config(db).countries,
+                                  _integrator_ips(db), payload.zone_id, payload.kind, payload.threshold)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    except Exception as e:
+        raise HTTPException(502, f"Cloudflare: {str(e)[:400]}")
+
+
+# ── Allowlist ─────────────────────────────────────────────────────────────────
+
+class AllowIn(BaseModel):
+    type: str
+    value: str
+    endpoint_key: str | None = None
+    note: str | None = None
+    days: int | None = None          # None = forever
+
+
+@router.get("/allow")
+def list_allow(db: Session = Depends(get_db)):
+    return [_allow_out(r) for r in db.query(SecurityAllowRule).order_by(SecurityAllowRule.id.desc()).all()]
+
+
+@router.post("/allow")
+def add_allow(payload: AllowIn, db: Session = Depends(get_db), user=Depends(get_current_user)):
+    if payload.type not in sa.ALLOW_TYPES:
+        raise HTTPException(422, "Tipo inválido")
+    value = payload.value.strip()
+    if payload.type == "ip":
+        from app.services.integrators import normalize_ip
+        try:
+            value = normalize_ip(value)
+        except ValueError as e:
+            raise HTTPException(422, str(e))
+    elif payload.type == "ua" and len(value) < 4:
+        raise HTTPException(422, "El fragmento de User-Agent tiene que tener al menos 4 caracteres")
+    elif payload.type == "kind" and value not in sa.KIND_NAMES:
+        raise HTTPException(422, "Tipo de anomalía inválido")
+    if payload.days is not None and not 1 <= payload.days <= 365:
+        raise HTTPException(422, "Duración inválida (1 a 365 días)")
+    now = sa.now_utc()
+    r = SecurityAllowRule(type=payload.type, value=value, endpoint_key=payload.endpoint_key or None,
+                          note=(payload.note or "").strip() or None, created_at=now,
+                          expires_at=now + timedelta(days=payload.days) if payload.days else None,
+                          created_by=getattr(user, "email", None) or "api-key")
+    db.add(r)
+    db.commit()
+    return _allow_out(r)
+
+
+@router.delete("/allow/{rule_id}")
+def delete_allow(rule_id: int, db: Session = Depends(get_db)):
+    r = db.get(SecurityAllowRule, rule_id)
+    if not r:
+        raise HTTPException(404, "Regla no encontrada")
+    db.delete(r)
+    db.commit()
+    return {"ok": True}
+
+
+# ── Repeat offenders and weekly digest ────────────────────────────────────────
+
+def _incident_dicts(db: Session, since: datetime) -> list[dict]:
+    labels = {w["key"]: w.get("label") or w["url"] for w in _watched(db)}
+    rows = db.query(SecurityIncident).filter(SecurityIncident.last_seen >= since).all()
+    return [{**_incident_out(i), "last_seen": _as_utc(i.last_seen),
+             "endpoint_label": labels.get(i.endpoint_key) or f"{i.endpoint_key} (todo el sitio)"} for i in rows]
+
+
+@router.get("/offenders")
+def offenders(days: int = 30, db: Session = Depends(get_db)):
+    days = max(1, min(days, 90))
+    out = sa.repeat_offenders(_incident_dicts(db, sa.now_utc() - timedelta(days=days)))
+    allowed = {r["value"] for r in allow_rules(db) if r["type"] == "ip"}
+    integ = {ip: i["name"] for i in integrators_brief(db) for ip in i["ips"]}
+    return [{**o, "first_seen": cf._iso(o["first_seen"]), "last_seen": cf._iso(o["last_seen"]),
+             "allowed": o["ip"] in allowed, "integrator": integ.get(o["ip"])} for o in out[:200]]
+
+
+def build_digest(db: Session) -> str:
+    cfg = load_config(db)
+    week = _incident_dicts(db, sa.now_utc() - timedelta(days=7))
+    offenders_ = sa.repeat_offenders(week)
+    open_now = db.query(SecurityIncident).filter(SecurityIncident.status == "open").count()
+    zones: list[dict] = []
+    creds = get_cf_creds(db)
+    if creds:
+        try:
+            zones = posture.get_posture(creds["account_id"], creds["api_token"], _watched(db), cfg.countries, _integrator_ips(db))
+        except Exception as e:
+            print(f"[security] digest posture failed: {e}")
+    return sa.digest_text(week, offenders_, zones, open_now, cfg.base_url)
+
+
+def digest_job() -> None:
+    db = SessionLocal()
+    try:
+        cfg = load_config(db)
+        if cfg.digest_enabled and cfg.webhook_url:
+            send_to_webhook(cfg.webhook_url, build_digest(db))
+    except Exception as e:
+        print(f"[security] digest failed: {e}")
+    finally:
+        db.close()
+
+
+@router.get("/digest/preview")
+def digest_preview(db: Session = Depends(get_db)):
+    return {"text": build_digest(db)}
+
+
+@router.post("/digest/test")
+def digest_test(db: Session = Depends(get_db)):
+    cfg = load_config(db)
+    if not cfg.webhook_url:
+        raise HTTPException(400, "Configurá primero el webhook de Google Chat")
+    if not send_to_webhook(cfg.webhook_url, build_digest(db)):
+        raise HTTPException(502, "Google Chat rechazó el mensaje")
+    return {"ok": True}

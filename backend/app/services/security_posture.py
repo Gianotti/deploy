@@ -39,6 +39,8 @@ def fetch_zone(token: str, zone: dict) -> dict:
     custom, c_err = _get(token, f"/zones/{zid}/rulesets/phases/http_request_firewall_custom/entrypoint")
     rules = lambda r: (r.get("rules") or []) if isinstance(r, dict) else ([] if r == [] else None)  # noqa: E731
     return {
+        "ruleset_ids": {"ratelimit": rl.get("id") if isinstance(rl, dict) else None,
+                        "custom": custom.get("id") if isinstance(custom, dict) else None},
         "settings": {s["id"]: s.get("value") for s in settings} if isinstance(settings, list) else None,
         "bot": bot if isinstance(bot, dict) else None,
         "ratelimit_rules": rules(rl),
@@ -47,27 +49,70 @@ def fetch_zone(token: str, zone: dict) -> dict:
     }
 
 
-def get_posture(account_id: str, token: str, hosts: dict[str, list[str]], countries: list[str], refresh: bool = False) -> list[dict]:
-    """One entry per zone that contains a watched host. `hosts` = {host: [path prefixes]}."""
+def _zones_for(account_id: str, token: str, endpoints: list[dict]) -> dict[str, dict]:
+    """{zone id: {zone, hosts: {host: [prefixes]}, geo_hosts: same but without kind "api"}}."""
     zones = cf.list_zones(account_id, token)
     by_zone: dict[str, dict] = {}
-    for host, prefixes in hosts.items():
-        z = cf.resolve_zone(host, zones)
+    for w in endpoints:
+        z = cf.resolve_zone(w["host"], zones)
         if not z:
             continue
-        e = by_zone.setdefault(z["id"], {"zone": z, "hosts": {}})
-        e["hosts"].setdefault(host, []).extend(prefixes)
+        e = by_zone.setdefault(z["id"], {"zone": z, "hosts": {}, "geo_hosts": {}})
+        e["hosts"].setdefault(w["host"], []).append(w["path_prefix"])
+        if (w.get("kind") or "public") != "api":
+            e["geo_hosts"].setdefault(w["host"], []).append(w["path_prefix"])
+    return by_zone
+
+
+def _raw(token: str, zone: dict, refresh: bool) -> dict:
+    cached = _cache.get(zone["id"])
+    if cached and not refresh and time.time() - cached[0] < TTL:
+        return cached[1]
+    raw = fetch_zone(token, zone)
+    _cache[zone["id"]] = (time.time(), raw)
+    return raw
+
+
+def get_posture(account_id: str, token: str, endpoints: list[dict], countries: list[str],
+                allow_ips: list[str] | None = None, refresh: bool = False) -> list[dict]:
+    """One entry per zone that contains a watched endpoint ({host, path_prefix, kind})."""
     out = []
-    for zid, e in by_zone.items():
-        cached = _cache.get(zid)
-        if cached and not refresh and time.time() - cached[0] < TTL:
-            raw = cached[1]
-        else:
-            raw = fetch_zone(token, e["zone"])
-            _cache[zid] = (time.time(), raw)
-        out.append({"zone": e["zone"]["name"], "plan": e["zone"].get("plan"),
-                    **evaluate(raw, e["hosts"], countries)})
+    for zid, e in _zones_for(account_id, token, endpoints).items():
+        raw = _raw(token, e["zone"], refresh)
+        out.append({"zone": e["zone"]["name"], "zone_id": zid, "plan": e["zone"].get("plan"),
+                    **evaluate(raw, e["hosts"], countries, e["geo_hosts"], allow_ips)})
     return out
+
+
+def apply_rule(account_id: str, token: str, endpoints: list[dict], countries: list[str], allow_ips: list[str],
+               zone_id: str, kind: str, threshold: int = 30) -> dict:
+    """Creates or updates OUR rule ("[Deploy WM] …" description) in the zone's custom-rules or
+    rate-limiting entrypoint; other rules are never touched. Needs Zone WAF: Edit on the token."""
+    e = _zones_for(account_id, token, endpoints).get(zone_id)
+    if not e:
+        raise ValueError("Esa zona no tiene URLs vigiladas")
+    rule = next((r for r in suggested_rules(e["hosts"], countries, e["geo_hosts"], allow_ips, threshold) if r["kind"] == kind), None)
+    if not rule:
+        raise ValueError("No hay regla para aplicar en esta zona")
+    phase = PHASES[kind]
+    body = rule["rule"]
+    cur = cf._request(token, "GET", f"/zones/{zone_id}/rulesets/phases/{phase}/entrypoint")
+    if not cur.get("success"):
+        d = cf._request(token, "PUT", f"/zones/{zone_id}/rulesets/phases/{phase}/entrypoint", {"rules": [body]})
+    else:
+        rs = cur["result"]
+        mine = next((r for r in rs.get("rules") or [] if (r.get("description") or "") == body["description"]), None)
+        if mine:
+            d = cf._request(token, "PATCH", f"/zones/{zone_id}/rulesets/{rs['id']}/rules/{mine['id']}", body)
+        else:
+            d = cf._request(token, "POST", f"/zones/{zone_id}/rulesets/{rs['id']}/rules", body)
+    if not d.get("success"):
+        msg = "; ".join(str(x.get("message")) for x in d.get("errors") or []) or "error"
+        if any(x.get("code") in (10000, 9109) for x in d.get("errors") or []) or "auth" in msg.lower():
+            msg += " — el token necesita el permiso Zone → Zone WAF → Edit"
+        raise RuntimeError(msg[:400])
+    _cache.pop(zone_id, None)
+    return {"ok": True, "kind": kind, "zone": e["zone"]["name"], "expression": body["expression"]}
 
 
 # ── Pure evaluation ───────────────────────────────────────────────────────────
@@ -81,23 +126,57 @@ def path_condition(prefixes: list[str]) -> str:
     return conds[0] if len(conds) == 1 else "(" + " or ".join(conds) + ")"
 
 
-def suggested_rules(hosts: dict[str, list[str]], countries: list[str]) -> list[dict]:
-    prefixes = sorted({p for ps in hosts.values() for p in ps})
-    if not prefixes:
-        return []
-    where = path_condition(prefixes)
-    hostset = " ".join(f'"{h}"' for h in sorted(hosts))
-    host_cond = f"http.host in {{{hostset}}}"
-    ctry = " ".join(f'"{c}"' for c in sorted(countries))
-    return [
-        {"kind": "geo", "title": "Desafío a países donde no operamos (y Tor)",
-         "where": "Security → WAF → Custom rules → Acción: Managed Challenge",
-         "expression": f"({host_cond} and {where} and not ip.src.country in {{{ctry}}})"},
-        {"kind": "ratelimit", "title": "Límite de requests por IP en los endpoints vigilados",
-         "where": "Security → WAF → Rate limiting rules (plan Free: 1 regla, período 10 s) → Acción: Block",
-         "expression": f"({host_cond} and {where})",
-         "note": "Contar por IP; empezá con un umbral holgado (ej. 30 requests cada 10 s) y bajalo mirando la pestaña Anomalías."},
-    ]
+PHASES = {"geo": "http_request_firewall_custom", "ratelimit": "http_ratelimit"}
+RULE_DESC = {"geo": "[Deploy WM] Desafío fuera de países operados", "ratelimit": "[Deploy WM] Límite por IP en endpoints vigilados"}
+
+
+def suggested_rules(hosts: dict[str, list[str]], countries: list[str], geo_hosts: dict[str, list[str]] | None = None,
+                    allow_ips: list[str] | None = None, threshold: int = 30) -> list[dict]:
+    """Copyable expressions + the exact ruleset rule `apply_rule()` would write.
+    Geo: Managed Challenge outside `countries` (Tor is a "country", T1, so it's covered) on the
+    browser-facing endpoints only (`geo_hosts`: kind "api" excluded, a challenge breaks scripts),
+    skipping known good bots and the integrators' registered IPs. Rate limit: the Free plan only
+    allows the URI path in the expression, so it is path-only (all hosts of the zone)."""
+    out = []
+    geo_hosts = hosts if geo_hosts is None else geo_hosts
+    gp = sorted({p for ps in geo_hosts.values() for p in ps})
+    if gp:
+        hostset = " ".join(f'"{h}"' for h in sorted(geo_hosts))
+        ctry = " ".join(f'"{c}"' for c in sorted(countries))
+        expr = f"(http.host in {{{hostset}}} and {path_condition(gp)} and not ip.src.country in {{{ctry}}} and not cf.client.bot"
+        ips = sorted(set(allow_ips or []))
+        if ips:
+            expr += f" and not ip.src in {{{' '.join(ips)}}}"
+        expr += ")"
+        out.append({"kind": "geo", "title": "Desafío a países donde no operamos (y Tor)",
+                    "where": "Security → WAF → Custom rules → Acción: Managed Challenge",
+                    "expression": expr,
+                    "note": ("Excluye endpoints de tipo API (un desafío rompe a los scripts), bots verificados"
+                             + (f" y {len(ips)} IP(s) de integradores." if ips else ".")),
+                    "rule": {"description": RULE_DESC["geo"], "expression": expr, "action": "managed_challenge", "enabled": True}})
+    ap = sorted({p for ps in hosts.values() for p in ps})
+    if ap:
+        expr = path_condition(ap)
+        expr = expr if expr.startswith("(") else f"({expr})"
+        out.append({"kind": "ratelimit", "title": f"Límite de {threshold} requests cada 10 s por IP",
+                    "where": "Security → WAF → Rate limiting rules (plan Free: 1 regla, período 10 s) → Acción: Block",
+                    "expression": expr,
+                    "note": "Por IP; si un integrador legítimo llega al límite, subí el umbral. En Free la condición solo puede usar el path.",
+                    "rule": {"description": RULE_DESC["ratelimit"], "expression": expr, "action": "block", "enabled": True,
+                             "ratelimit": {"characteristics": ["cf.colo.id", "ip.src"], "period": 10,
+                                           "requests_per_period": threshold, "mitigation_timeout": 10}}})
+    return out
+
+
+def _rule_state(rules: list[dict] | None, suggested: dict) -> str | None:
+    """'applied' | 'outdated' | None: whether OUR rule exists and matches the suggestion."""
+    mine = next((r for r in rules or [] if (r.get("description") or "") == suggested["rule"]["description"]), None)
+    if not mine:
+        return None
+    if "ratelimit" in suggested["rule"]:
+        suggested["current_threshold"] = (mine.get("ratelimit") or {}).get("requests_per_period")
+    same = mine.get("expression") == suggested["expression"] and mine.get("enabled") is not False
+    return "applied" if same else "outdated"
 
 
 def _covers(rules: list[dict], prefixes: list[str], needle: str | None = None) -> bool:
@@ -112,7 +191,8 @@ def _covers(rules: list[dict], prefixes: list[str], needle: str | None = None) -
     return False
 
 
-def evaluate(raw: dict, hosts: dict[str, list[str]], countries: list[str]) -> dict:
+def evaluate(raw: dict, hosts: dict[str, list[str]], countries: list[str], geo_hosts: dict[str, list[str]] | None = None,
+             allow_ips: list[str] | None = None) -> dict:
     s = raw.get("settings")
     checks: list[dict] = []
     if s is None:
@@ -177,5 +257,7 @@ def evaluate(raw: dict, hosts: dict[str, list[str]], countries: list[str]) -> di
     weights = {"ok": 1.0, "warn": 0.5, "fail": 0.0}
     scored = [c for c in checks if c["status"] in weights]
     score = round(100 * sum(weights[c["status"]] for c in scored) / len(scored)) if scored else None
-    return {"score": score, "checks": checks, "hosts": hosts, "suggested_rules": suggested_rules(hosts, countries),
-            "errors": raw.get("errors") or {}}
+    sugg = suggested_rules(hosts, countries, geo_hosts, allow_ips)
+    for r in sugg:
+        r["state"] = _rule_state(raw.get("custom_rules" if r["kind"] == "geo" else "ratelimit_rules"), r)
+    return {"score": score, "checks": checks, "hosts": hosts, "suggested_rules": sugg, "errors": raw.get("errors") or {}}

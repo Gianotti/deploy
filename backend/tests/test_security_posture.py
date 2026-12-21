@@ -42,8 +42,34 @@ def test_no_permission_is_unknown_and_not_scored():
 
 
 def test_suggested_rules():
-    rules = {r["kind"]: r["expression"] for r in sp.suggested_rules(HOSTS, ["US", "AR"])}
-    assert rules["geo"] == ('(http.host in {"shop.example.com"} and starts_with(http.request.uri.path, '
-                            '"/payments/intentions/") and not ip.src.country in {"AR" "US"})')
-    assert "ip.src.country" not in rules["ratelimit"]
+    rules = {r["kind"]: r for r in sp.suggested_rules(HOSTS, ["US", "AR"], allow_ips=["1.2.3.4"])}
+    assert rules["geo"]["expression"] == (
+        '(http.host in {"shop.example.com"} and starts_with(http.request.uri.path, "/payments/intentions/") '
+        'and not ip.src.country in {"AR" "US"} and not cf.client.bot and not ip.src in {1.2.3.4})')
+    assert rules["geo"]["rule"]["action"] == "managed_challenge"
+    rl = rules["ratelimit"]
+    assert rl["expression"] == '(starts_with(http.request.uri.path, "/payments/intentions/"))'
+    assert rl["rule"]["ratelimit"]["period"] == 10 and rl["rule"]["ratelimit"]["requests_per_period"] == 30
     assert sp.suggested_rules({}, ["AR"]) == []
+
+
+def test_geo_rule_skips_api_endpoints():
+    hosts = {"shop.example.com": ["/payments/"], "api.example.com": ["/v1/"]}
+    rules = {r["kind"]: r for r in sp.suggested_rules(hosts, ["AR"], geo_hosts={"shop.example.com": ["/payments/"]})}
+    assert "api.example.com" not in rules["geo"]["expression"]
+    assert "/v1/" in rules["ratelimit"]["expression"]
+    assert [r["kind"] for r in sp.suggested_rules(hosts, ["AR"], geo_hosts={})] == ["ratelimit"]
+
+
+def test_rule_state():
+    sugg = {r["kind"]: r for r in sp.suggested_rules(HOSTS, ["AR"])}
+    geo = sugg["geo"]
+    assert sp._rule_state([], geo) is None
+    assert sp._rule_state([{"description": geo["rule"]["description"], "expression": geo["expression"]}], geo) == "applied"
+    assert sp._rule_state([{"description": geo["rule"]["description"], "expression": "(true)"}], geo) == "outdated"
+    rl = sugg["ratelimit"]
+    mine = {"description": rl["rule"]["description"], "expression": rl["expression"], "ratelimit": {"requests_per_period": 50}}
+    assert sp._rule_state([mine], rl) == "applied" and rl["current_threshold"] == 50
+    mine = {**mine, "expression": "(true)"}
+    out = sp.evaluate({"settings": GOOD, "bot": None, "ratelimit_rules": [mine], "custom_rules": []}, HOSTS, ["AR"])
+    assert {r["kind"]: r["state"] for r in out["suggested_rules"]} == {"geo": None, "ratelimit": "outdated"}

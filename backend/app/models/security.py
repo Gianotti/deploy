@@ -37,3 +37,19 @@ class SecurityIncident(Base):
     last_seen = Column(DateTime(timezone=True), nullable=False)
     resolved_at = Column(DateTime(timezone=True), nullable=True)
     resolved_by = Column(String, nullable=True)
+
+
+class SecurityAllowRule(Base):
+    """Known / muted traffic for /security: `type` ip (exact address), ua (User-Agent contains
+    `value`, case-sensitive) or kind (anomaly kind muted). `endpoint_key` None = every endpoint;
+    `expires_at` None = forever."""
+    __tablename__ = "security_allow_rules"
+
+    id = Column(Integer, primary_key=True, index=True)
+    type = Column(String(16), nullable=False)
+    value = Column(String, nullable=False)
+    endpoint_key = Column(String, nullable=True)
+    note = Column(String, nullable=True)
+    expires_at = Column(DateTime(timezone=True), nullable=True)
+    created_by = Column(String, nullable=True)
+    created_at = Column(DateTime(timezone=True), nullable=False)

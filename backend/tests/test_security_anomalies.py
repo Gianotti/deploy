@@ -155,3 +155,83 @@ def test_should_notify_and_chat_text():
     a = sa._anomaly("rate", "high", "Ráfagas", "detalle", ips=[{"ip": "1.2.3.4", "country": "RU"}])
     txt = sa.chat_text("Pagos", a, base_url="https://x.com/")
     assert "🔴" in txt and "1.2.3.4 (RU)" in txt and txt.endswith("https://x.com/security")
+
+
+def test_ua_family_and_compact_hours_uas():
+    assert sa.ua_family("Mozilla/5.0 (Windows NT 10.0) Chrome/120.0.6099.1") == "Mozilla/# (Windows NT #) Chrome/#"
+    assert sa.ua_family("") == "(vacío)"
+    h = "2026-12-21T14:00:00Z"
+    z = {"total": [g(10, datetimeHour=h)], "countries": [], "status": [],
+         "uas": [g(6, datetimeHour=h, userAgent="curl/8.1"), g(4, datetimeHour=h, userAgent="curl/7.9")]}
+    row = list(sa.compact_hours(z).values())[0]
+    assert row["uas"] == {"curl/#": 10} and row["scripted"] == 10
+
+
+def test_new_ua_needs_history_and_volume():
+    hist = history(days=4)
+    for d in hist.values():
+        d["uas"] = {"Mozilla/# Chrome/#": d["requests"]}
+    base = sa.baseline(hist, NOW)
+    assert base["ua_hours"] >= sa.NEW_UA_MIN_HOURS
+    lv = live(1000, user_agents=[{"user_agent": "Mozilla/5.0 Chrome/121", "requests": 800, "kind": None, "label": None},
+                                 {"user_agent": "python-requests/2.31", "requests": 200, "kind": "script", "label": "python-requests"}])
+    out = sa.detect_new_uas(lv, base)
+    assert len(out) == 1 and out[0]["severity"] == "medium"
+    assert out[0]["evidence"]["user_agents"][0]["requests"] == 200
+    assert sa.detect_new_uas(lv, sa.baseline(history(days=4), NOW)) == []        # no UA history yet
+    small = live(1000, user_agents=[{"user_agent": "odd/1", "requests": 10, "kind": None, "label": None}])
+    assert sa.detect_new_uas(small, base) == []
+
+
+def test_spoofing():
+    integ = [{"id": 1, "name": "Acme", "ips": ["10.0.0.1"], "patterns": ["AcmeClient"]},
+             {"id": 2, "name": "NoIps", "patterns": ["NoIpsBot"], "ips": []}]
+    ip = lambda addr, ua, country="AR", req=50: {"ip": addr, "user_agent": ua, "country": country, "requests": req}  # noqa: E731
+    lv = live(top_ips=[ip("10.0.0.1", "AcmeClient/1"), ip("5.5.5.5", "AcmeClient/1"),
+                       ip("6.6.6.6", "NoIpsBot/2"), ip("7.7.7.7", "NoIpsBot/2", "RU")])
+    out = sa.detect_spoofing(lv, integ, ["AR"])
+    assert len(out) == 1
+    got = {i["ip"]: i["integrator"] for i in out[0]["evidence"]["ips"]}
+    assert got == {"5.5.5.5": "Acme", "7.7.7.7": "NoIps"}
+    assert sa.detect_spoofing(live(top_ips=[ip("5.5.5.5", "Firefox")]), integ, ["AR"]) == []
+
+
+def test_allowlist_live_and_anomalies():
+    rules = [{"type": "ip", "value": "1.1.1.1"}, {"type": "ua", "value": "Uptime"}, {"type": "kind", "value": "volume"}]
+    lv = live(1000, countries=[{"country": "AR", "requests": 700}, {"country": "US", "requests": 300}],
+              top_ips=[{"ip": "1.1.1.1", "country": "US", "requests": 300, "user_agent": "x"},
+                       {"ip": "2.2.2.2", "country": "AR", "requests": 100, "user_agent": "UptimeRobot/2"},
+                       {"ip": "3.3.3.3", "country": "AR", "requests": 50, "user_agent": "y"}],
+              user_agents=[{"user_agent": "UptimeRobot/2", "requests": 100}, {"user_agent": "x", "requests": 300}])
+    out = sa.apply_allow_to_live(lv, rules)
+    assert out["requests"] == 600 and [i["ip"] for i in out["top_ips"]] == ["3.3.3.3"]
+    assert out["countries"] == [{"country": "AR", "requests": 600}]
+    assert [u["user_agent"] for u in out["user_agents"]] == ["x"]
+    an = [sa._anomaly("volume", "high", "t", "d"), sa._anomaly("rate", "high", "t", "d", ips=[{"ip": "1.1.1.1"}]),
+          sa._anomaly("enumeration", "high", "t", "d", ips=[{"ip": "1.1.1.1"}, {"ip": "9.9.9.9"}])]
+    kept = sa.apply_allow_to_anomalies(an, rules)
+    assert [a["kind"] for a in kept] == ["enumeration"] and kept[0]["evidence"]["ips"] == [{"ip": "9.9.9.9"}]
+
+
+def test_active_allow():
+    rules = [{"type": "ip", "value": "a", "endpoint_key": None, "expires_at": None},
+             {"type": "ip", "value": "b", "endpoint_key": "k2", "expires_at": None},
+             {"type": "ip", "value": "c", "endpoint_key": None, "expires_at": NOW - timedelta(minutes=1)}]
+    assert [r["value"] for r in sa.active_allow(rules, NOW, "k1")] == ["a"]
+    assert [r["value"] for r in sa.active_allow(rules, NOW, "k2")] == ["a", "b"]
+
+
+def test_repeat_offenders_and_digest():
+    inc = lambda i, key, kind, sev, ips: {"id": i, "endpoint_key": key, "endpoint_label": key, "kind": kind,  # noqa: E731
+                                          "severity": sev, "last_seen": NOW - timedelta(hours=i), "evidence": {"ips": ips}}
+    incs = [inc(1, "login", "rate", "medium", [{"ip": "1.1.1.1", "country": "RU", "requests": 10}]),
+            inc(2, "pay", "geo", "high", [{"ip": "1.1.1.1", "country": "RU", "requests": 5}, {"ip": "2.2.2.2", "requests": 1}]),
+            inc(3, "pay", "rate", "low", [{"ip": "3.3.3.3", "requests": 1}])]
+    off = sa.repeat_offenders(incs)
+    assert [o["ip"] for o in off] == ["1.1.1.1"]
+    assert off[0]["incidents"] == 2 and off[0]["endpoints"] == ["login", "pay"] and off[0]["worst"] == "high"
+    txt = sa.digest_text(incs, off, [{"zone": "example.com", "score": 70, "checks": [{"label": "HSTS", "status": "fail"}]}],
+                         1, "https://x.test/")
+    assert "3 incidente(s)" in txt and "1.1.1.1" in txt and "70/100" in txt and "HSTS" in txt
+    assert txt.endswith("https://x.test/security")
+    assert "Sin incidentes" in sa.digest_text([], [], [], 0)

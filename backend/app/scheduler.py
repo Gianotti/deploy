@@ -68,6 +68,24 @@ def rebuild_digest_job(cfg) -> None:
     )
 
 
+def rebuild_security_digest_job(cfg) -> None:
+    """(Re)creates the weekly `security_digest` job from a SecurityConfig (or removes it)."""
+    from app.api.endpoints.security import digest_job
+
+    if scheduler.get_job("security_digest"):
+        scheduler.remove_job("security_digest")
+    if not cfg or not cfg.digest_enabled or not cfg.webhook_url:
+        return
+    hour, minute = map(int, cfg.digest_time.split(":"))
+    scheduler.add_job(
+        digest_job,
+        CronTrigger(day_of_week=cfg.digest_weekday, hour=hour, minute=minute, timezone="UTC"),
+        id="security_digest",
+        replace_existing=True,
+        max_instances=1,
+    )
+
+
 # ── Integrator monthly report e-mail ─────────────────────────────────────────
 
 def rebuild_integrator_report_job(cfg) -> None:

@@ -10,6 +10,7 @@ endpoint key + kind, so a running attack updates one incident instead of opening
 """
 from __future__ import annotations
 
+import re
 from datetime import datetime, timedelta, timezone
 from statistics import median
 
@@ -36,6 +37,12 @@ AUTOMATION_SHARE = 0.30
 ERRORS_MIN_REQUESTS = 50
 ERRORS_4XX_SHARE = 0.50
 ERRORS_5XX_MIN, ERRORS_5XX_SHARE = 20, 0.10
+UA_KEEP_PER_HOUR = 40           # UA families stored per hour (top by requests)
+NEW_UA_MIN_REQUESTS = 30        # a never-seen client needs this many requests in the window…
+NEW_UA_MIN_SHARE = 0.05         # …and this share of the endpoint's traffic
+NEW_UA_MIN_HOURS = 72           # hours of stored UA history before "new client" alerts
+SPOOF_MIN_REQUESTS = 5
+BACKFILL_HOURS = 7 * 24         # first sync goes back this far, as far as the plan allows
 SCANNER_MIN_PATHS = 3          # distinct probe paths from one IP
 
 # Probe paths that only scanners ask for (Cloudflare `clientRequestPath_like` patterns).
@@ -87,10 +94,25 @@ def compact_hours(z: dict) -> dict[str, dict]:
         row = hour(g)
         row["status"][b] = row["status"].get(b, 0) + g["count"]
     for g in z.get("uas") or []:
-        hit = classify(g["dimensions"].get("userAgent") or "", None)
+        ua = g["dimensions"].get("userAgent") or ""
+        row = hour(g)
+        hit = classify(ua, None)
         if hit and hit[0] in ("script", "bot"):
-            hour(g)["scripted"] += g["count"]
+            row["scripted"] += g["count"]
+        fam = ua_family(ua)
+        fams = row.setdefault("uas", {})
+        fams[fam] = fams.get(fam, 0) + g["count"]
+    for row in out.values():
+        if "uas" in row and len(row["uas"]) > UA_KEEP_PER_HOUR:
+            row["uas"] = dict(sorted(row["uas"].items(), key=lambda kv: -kv[1])[:UA_KEEP_PER_HOUR])
     return out
+
+
+def ua_family(ua: str) -> str:
+    """User-Agent without version numbers, so a browser update isn't a "new client":
+    'Mozilla/5.0 (Windows NT 10.0) Chrome/120.0.1' → 'Mozilla/# (Windows NT #) Chrome/#'."""
+    fam = re.sub(r"\d+(?:[._]\d+)*", "#", (ua or "").strip())
+    return re.sub(r"\s+", " ", fam)[:160] or "(vacío)"
 
 
 def hours_to_fetch(stored: dict[datetime, bool], now: datetime, lookback_hours: int = 23) -> datetime | None:
@@ -111,11 +133,16 @@ def baseline(history: dict[datetime, dict], now: datetime, days: int = BASELINE_
     of scripted clients and 4xx. `samples` < BASELINE_MIN_DAYS means "not enough history"."""
     hod = now.replace(minute=0, second=0, microsecond=0)
     rpms, scripted, err4, seen = [], [], [], set()
+    uas_seen: set[str] = set()
+    ua_hours = 0
     total_req = 0
     for h, d in history.items():
         if h >= hod or h < hod - timedelta(days=days):
             continue
         seen.update(c for c, n in (d.get("countries") or {}).items() if n > 0)
+        if "uas" in d:
+            ua_hours += 1
+            uas_seen.update(d["uas"])
         req = d.get("requests") or 0
         total_req += req
         if h.hour == hod.hour:
@@ -130,6 +157,8 @@ def baseline(history: dict[datetime, dict], now: datetime, days: int = BASELINE_
         "scripted_share": round(median(scripted), 3) if scripted else None,
         "error_4xx_share": round(median(err4), 3) if err4 else None,
         "requests": total_req,
+        "ua_hours": ua_hours,
+        "uas_seen": sorted(uas_seen),
     }
 
 
@@ -249,14 +278,79 @@ def detect_errors(live: dict, base: dict, kind: str) -> list[dict]:
     return out
 
 
+def detect_new_uas(live: dict, base: dict) -> list[dict]:
+    """Clients (UA families) never seen on this endpoint that suddenly carry real volume."""
+    if (base.get("ua_hours") or 0) < NEW_UA_MIN_HOURS:
+        return []
+    total = live.get("requests") or 0
+    seen = set(base.get("uas_seen") or [])
+    fams: dict[str, dict] = {}
+    for u in live.get("user_agents") or []:
+        f = fams.setdefault(ua_family(u.get("user_agent") or ""), {"requests": 0, "kind": u.get("kind"),
+                                                                    "label": u.get("label"), "example": u.get("user_agent") or ""})
+        f["requests"] += u["requests"]
+    new = [{"family": k, **v} for k, v in fams.items()
+           if k not in seen and v["requests"] >= NEW_UA_MIN_REQUESTS and total and v["requests"] / total >= NEW_UA_MIN_SHARE]
+    if not new:
+        return []
+    new.sort(key=lambda x: -x["requests"])
+    reqs = sum(x["requests"] for x in new)
+    sev = "medium" if any(x["kind"] in ("script", "bot") for x in new) else "low"
+    return [_anomaly("new_ua", sev, f"Cliente nuevo: {new[0]['label'] or new[0]['example'][:60] or '(sin User-Agent)'}"
+                     + (f" y {len(new) - 1} más" if len(new) > 1 else ""),
+                     f"{_pct(reqs / total)} del tráfico viene de User-Agents que nunca se vieron en este endpoint.",
+                     user_agents=[{"user_agent": x["example"][:200], "label": x["label"], "requests": x["requests"]} for x in new[:10]],
+                     share=round(reqs / total, 3))]
+
+
+def detect_spoofing(live: dict, integrators: list[dict], expected: list[str]) -> list[dict]:
+    """Someone using a registered integrator's User-Agent from somewhere that isn't the integrator.
+    `integrators` = [{id, name, ips: [..], patterns: [..]}] (active ones). If the integrator has
+    registered IPs, any other IP with its UA is suspicious; if it has none (many never share
+    them), only Tor or a country outside `expected` is."""
+    from app.services.integrators import _ua_regex, normalize_ip
+
+    def norm(ip: str) -> str:
+        try:
+            return normalize_ip(ip)
+        except ValueError:
+            return ip
+    all_ips = {norm(ip) for i in integrators for ip in i.get("ips") or []}
+    rx = [(i, [_ua_regex(p) for p in i.get("patterns") or []]) for i in integrators]
+    exp = set(expected)
+    hits = []
+    for ip in live.get("top_ips") or []:
+        ua, addr = ip.get("user_agent") or "", norm(ip.get("ip") or "")
+        if not ua or addr in all_ips or (ip.get("requests") or 0) < SPOOF_MIN_REQUESTS:
+            continue
+        for integ, pats in rx:
+            if not any(r.search(ua) for r in pats):
+                continue
+            odd_place = ip.get("country") == TOR or (ip.get("country") not in exp and ip.get("country") not in UNKNOWN_COUNTRIES)
+            if integ.get("ips") or odd_place:
+                hits.append({**_ip_brief(ip), "integrator": integ["name"],
+                             "reason": "IP no registrada" if integ.get("ips") else "país inusual"})
+                break
+    if not hits:
+        return []
+    names = sorted({h["integrator"] for h in hits})
+    sev = "high" if sum(h["requests"] or 0 for h in hits) >= 200 or any(h["country"] == TOR for h in hits) else "medium"
+    return [_anomaly("spoofing", sev, f"Posible suplantación de {', '.join(names[:3])}",
+                     f"{len(hits)} IP(s) usan el User-Agent de un integrador sin ser una IP suya: alguien puede estar "
+                     "haciéndose pasar por él para no levantar sospechas.",
+                     ips=hits[:20], integrators=names)]
+
+
 def _ip_brief(ip: dict) -> dict:
     return {k: ip.get(k) for k in ("ip", "country", "requests", "distinct_ids", "peak_rpm", "label", "user_agent")}
 
 
-def detect(live: dict, expected: list[str], base: dict, kind: str, window_minutes: int) -> list[dict]:
+def detect(live: dict, expected: list[str], base: dict, kind: str, window_minutes: int,
+           integrators: list[dict] | None = None) -> list[dict]:
     """All anomalies for one endpoint, most severe first."""
     found = (detect_geo(live, expected, base) + detect_volume(live, base, window_minutes)
-             + detect_ips(live, kind) + detect_automation(live, base, kind) + detect_errors(live, base, kind))
+             + detect_ips(live, kind) + detect_automation(live, base, kind) + detect_errors(live, base, kind)
+             + detect_new_uas(live, base) + detect_spoofing(live, integrators or [], expected))
     return sorted(found, key=lambda a: -SEVERITIES.index(a["severity"]))
 
 
@@ -325,3 +419,118 @@ def chat_text(endpoint_label: str, anomaly: dict, escalated: bool = False, base_
 
 def now_utc() -> datetime:
     return datetime.now(timezone.utc)
+
+
+# ── Allowlist ("conocido / silenciar") ────────────────────────────────────────
+
+ALLOW_TYPES = ("ip", "ua", "kind")
+
+
+def active_allow(rules: list[dict], now: datetime, endpoint_key: str | None) -> list[dict]:
+    """Rules in force for an endpoint: not expired, global (endpoint_key None) or for this key."""
+    return [r for r in rules if (not r.get("expires_at") or r["expires_at"] > now)
+            and (not r.get("endpoint_key") or r["endpoint_key"] == endpoint_key)]
+
+
+def _ua_allowed(ua: str, rules: list[dict]) -> bool:
+    return any(r["type"] == "ua" and r["value"] and r["value"] in (ua or "") for r in rules)
+
+
+def apply_allow_to_live(live: dict, rules: list[dict]) -> dict:
+    """Takes allowed IPs and User-Agents out of the live analysis before the detectors run: their
+    requests leave the totals, the country counts and the IP / UA lists."""
+    ips = {r["value"] for r in rules if r["type"] == "ip"}
+    if not ips and not any(r["type"] == "ua" for r in rules):
+        return live
+    keep, drop = [], []
+    for ip in live.get("top_ips") or []:
+        (drop if ip.get("ip") in ips or _ua_allowed(ip.get("user_agent") or "", rules) else keep).append(ip)
+    removed = sum(ip.get("requests") or 0 for ip in drop)
+    by_country: dict[str, int] = {}
+    for ip in drop:
+        by_country[ip.get("country") or ""] = by_country.get(ip.get("country") or "", 0) + (ip.get("requests") or 0)
+    countries = [{**c, "requests": c["requests"] - by_country.get(c["country"], 0)} for c in live.get("countries") or []]
+    uas = [u for u in live.get("user_agents") or [] if not _ua_allowed(u.get("user_agent") or "", rules)]
+    ua_removed = sum(u["requests"] for u in live.get("user_agents") or []) - sum(u["requests"] for u in uas)
+    removed = max(removed, ua_removed)
+    return {**live, "requests": max((live.get("requests") or 0) - removed, 0), "top_ips": keep,
+            "countries": [c for c in countries if c["requests"] > 0], "user_agents": uas, "allowed_requests": removed}
+
+
+def apply_allow_to_anomalies(anomalies: list[dict], rules: list[dict]) -> list[dict]:
+    """Drops muted kinds, and allowed IPs from the evidence (an IP-based anomaly left without IPs goes)."""
+    muted = {r["value"] for r in rules if r["type"] == "kind"}
+    ips = {r["value"] for r in rules if r["type"] == "ip"}
+    out = []
+    for a in anomalies:
+        if a["kind"] in muted:
+            continue
+        ev = a["evidence"].get("ips")
+        if ev is not None and (ips or any(r["type"] == "ua" for r in rules)):
+            left = [i for i in ev if i.get("ip") not in ips and not _ua_allowed(i.get("user_agent") or "", rules)]
+            if not left and ev:
+                continue
+            a = {**a, "evidence": {**a["evidence"], "ips": left}}
+        out.append(a)
+    return out
+
+
+# ── Repeat offenders and weekly digest ────────────────────────────────────────
+
+def repeat_offenders(incidents: list[dict], min_incidents: int = 2) -> list[dict]:
+    """IPs that show up in the evidence of several incidents (or on several endpoints).
+    `incidents` = [{id, endpoint_key, endpoint_label, kind, severity, last_seen, evidence}]."""
+    by_ip: dict[str, dict] = {}
+    for inc in incidents:
+        for ip in inc["evidence"].get("ips") or []:
+            addr = ip.get("ip")
+            if not addr:
+                continue
+            e = by_ip.setdefault(addr, {"ip": addr, "country": ip.get("country") or "", "incidents": set(), "endpoints": set(),
+                                        "kinds": set(), "worst": "low", "requests": 0, "first_seen": inc["last_seen"],
+                                        "last_seen": inc["last_seen"], "user_agent": ip.get("user_agent") or ""})
+            e["incidents"].add(inc["id"])
+            e["endpoints"].add(inc.get("endpoint_label") or inc["endpoint_key"])
+            e["kinds"].add(inc["kind"])
+            e["requests"] += ip.get("requests") or 0
+            e["first_seen"] = min(e["first_seen"], inc["last_seen"])
+            e["last_seen"] = max(e["last_seen"], inc["last_seen"])
+            if SEVERITIES.index(inc["severity"]) > SEVERITIES.index(e["worst"]):
+                e["worst"] = inc["severity"]
+    out = []
+    for e in by_ip.values():
+        if len(e["incidents"]) >= min_incidents or len(e["endpoints"]) >= 2:
+            out.append({**e, "incidents": len(e["incidents"]), "endpoints": sorted(e["endpoints"]), "kinds": sorted(e["kinds"])})
+    return sorted(out, key=lambda e: (-e["incidents"], -SEVERITIES.index(e["worst"]), -e["requests"]))
+
+
+KIND_NAMES = {"geo": "Países no esperados", "tor": "Tor", "volume": "Picos de tráfico", "enumeration": "Enumeración de IDs",
+              "rate": "Ráfagas por IP", "automation": "Scripts/bots", "errors_4xx": "Errores 4xx", "errors_5xx": "Errores 5xx",
+              "scanner": "Escaneos", "new_ua": "Clientes nuevos", "spoofing": "Suplantación de integrador"}
+
+
+def digest_text(incidents: list[dict], offenders: list[dict], posture: list[dict], open_now: int, base_url: str = "") -> str:
+    """Weekly Google Chat summary. `incidents` = the ones seen in the last 7 days."""
+    lines = ["🛡️ *Seguridad — resumen semanal*"]
+    if not incidents:
+        lines.append("Sin incidentes en los últimos 7 días.")
+    else:
+        sev = {s: sum(1 for i in incidents if i["severity"] == s) for s in SEVERITIES}
+        lines.append(f"{len(incidents)} incidente(s): {sev['high']} alta, {sev['medium']} media, {sev['low']} baja · {open_now} abierto(s) ahora")
+        kinds: dict[str, int] = {}
+        for i in incidents:
+            kinds[i["kind"]] = kinds.get(i["kind"], 0) + 1
+        lines.append("Tipos: " + ", ".join(f"{KIND_NAMES.get(k, k)} ({n})" for k, n in sorted(kinds.items(), key=lambda kv: -kv[1])))
+        eps: dict[str, int] = {}
+        for i in incidents:
+            eps[i.get("endpoint_label") or i["endpoint_key"]] = eps.get(i.get("endpoint_label") or i["endpoint_key"], 0) + 1
+        lines.append("Más afectados: " + ", ".join(f"{k} ({n})" for k, n in sorted(eps.items(), key=lambda kv: -kv[1])[:3]))
+    if offenders:
+        lines.append("IPs reincidentes: " + ", ".join(f"{o['ip']} ({o['country'] or '?'}, {o['incidents']} inc.)" for o in offenders[:5]))
+    for z in posture:
+        bad = [c["label"] for c in z.get("checks") or [] if c["status"] == "fail"]
+        score = z.get("score")
+        lines.append(f"Postura {z['zone']}: {score if score is not None else '?'}/100" + (f" — falta: {', '.join(bad[:3])}" if bad else ""))
+    if base_url:
+        lines.append(f"{base_url.rstrip('/')}/security")
+    return "\n".join(lines)

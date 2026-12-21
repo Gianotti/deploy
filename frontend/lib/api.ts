@@ -623,7 +623,7 @@ export interface SecurityEndpoint extends WatchedEndpoint {
     status: Record<string, number> | null; error_4xx_share: number | null; error_5xx_share: number | null;
     scripted_share: number; outside_share: number;
     countries: { country: string; requests: number; expected: boolean }[];
-    plan: string | null; zone: string | null; waf_expression: string | null;
+    plan: string | null; zone: string | null; waf_expression: string | null; allowed_requests?: number;
   };
   baseline?: { samples: number; rpm: number | null; countries_seen: string[]; scripted_share: number | null; error_4xx_share: number | null };
   open_incidents: number;
@@ -645,11 +645,15 @@ export interface SecurityIncident {
   evidence: SecurityAnomaly["evidence"]; status: "open" | "ack" | "resolved"; hits: number;
   first_seen: string; last_seen: string; resolved_at: string | null; resolved_by: string | null;
 }
-export interface SecurityConfig { enabled: boolean; countries: string[]; webhook_url: string; min_severity: Severity; base_url: string }
+export interface SecurityConfig {
+  enabled: boolean; countries: string[]; webhook_url: string; min_severity: Severity; base_url: string;
+  digest_enabled: boolean; digest_weekday: number; digest_time: string;
+}
 export interface PostureCheck { id: string; label: string; status: "ok" | "warn" | "fail" | "unknown"; detail: string; fix: string }
 export interface ZonePosture {
-  zone: string; plan: string | null; score: number | null; checks: PostureCheck[]; hosts: Record<string, string[]>;
-  suggested_rules: { kind: string; title: string; where: string; expression: string; note?: string }[];
+  zone: string; zone_id: string; plan: string | null; score: number | null; checks: PostureCheck[]; hosts: Record<string, string[]>;
+  suggested_rules: { kind: "geo" | "ratelimit"; title: string; where: string; expression: string; note?: string;
+    rule: Record<string, unknown>; state: "applied" | "outdated" | null; current_threshold?: number | null }[];
   errors: Record<string, string>;
 }
 
@@ -676,6 +680,36 @@ export async function saveSecurityConfig(data: SecurityConfig): Promise<Security
 }
 export async function testSecurityNotify(): Promise<void> {
   await api.post("/security/config/test");
+}
+export type AllowType = "ip" | "ua" | "kind";
+export interface SecurityAllowRule {
+  id: number; type: AllowType; value: string; endpoint_key: string | null; note: string | null;
+  expires_at: string | null; created_by: string | null; created_at: string;
+}
+export interface SecurityOffender {
+  ip: string; country: string; incidents: number; endpoints: string[]; kinds: string[]; worst: Severity; requests: number;
+  first_seen: string; last_seen: string; user_agent: string; allowed: boolean; integrator: string | null;
+}
+export async function getSecurityAllow(): Promise<SecurityAllowRule[]> {
+  return (await api.get<SecurityAllowRule[]>("/security/allow")).data;
+}
+export async function addSecurityAllow(data: { type: AllowType; value: string; endpoint_key?: string | null; note?: string; days?: number | null }): Promise<SecurityAllowRule> {
+  return (await api.post<SecurityAllowRule>("/security/allow", data)).data;
+}
+export async function deleteSecurityAllow(id: number): Promise<void> {
+  await api.delete(`/security/allow/${id}`);
+}
+export async function getSecurityOffenders(days = 30): Promise<SecurityOffender[]> {
+  return (await api.get<SecurityOffender[]>("/security/offenders", { params: { days } })).data;
+}
+export async function applyPostureRule(data: { zone_id: string; kind: "geo" | "ratelimit"; threshold?: number }): Promise<{ ok: boolean; zone: string; expression: string }> {
+  return (await api.post("/security/posture/apply", data)).data;
+}
+export async function getSecurityDigestPreview(): Promise<string> {
+  return (await api.get<{ text: string }>("/security/digest/preview")).data.text;
+}
+export async function testSecurityDigest(): Promise<void> {
+  await api.post("/security/digest/test");
 }
 export async function updateSecurityWatched(data: { key: string; label: string | null; kind: SecurityKind; countries: string[] | null }): Promise<WatchedEndpoint[]> {
   return (await api.put<WatchedEndpoint[]>("/security/watched", data)).data;

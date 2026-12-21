@@ -141,6 +141,22 @@ Credentials (`account_id` + `api_token`) live in `IntegrationConfig` under key `
 
 **Security section** (`/security`, admin only; router `api/endpoints/security.py`, UI `app/security/page.tsx`): anomaly detection on the same watched URLs (`cloudflare_watched_endpoints`, which now also carry `kind` = login|payments|api|public, tuning thresholds, and optional per-URL `countries`). The plan is Free (no ASN/firewall, short retention), so the scheduler job `security_checks` (`run_checks()`, every 10 min) stores each endpoint's traffic per UTC hour in `security_endpoint_hours` (migration `017_add_security`; only missing hours are fetched, kept 35 days) as the baseline, analyses the last 15 min with `endpoint_security.get_endpoint_security()`, and queries every watched host for scanner probes (`SCANNER_PATTERNS`: .env, .git, wp-login…). The pure detectors in `services/security_anomalies.py` (tested in `test_security_anomalies.py`) flag Tor (`T1`), countries outside the expected list (default AR, CO, PA, US in IntegrationConfig `security_config`), volume vs. the same hour of day, ID enumeration, per-IP bursts, scripted clients, 4xx (credential stuffing on login) and 5xx. Anomalies become `security_incidents`, deduplicated by endpoint + kind (`merge_decision()`: a repeat within 2 h updates, a higher severity escalates; 6 h unseen auto-resolves) and new/escalated ones go to the Google Chat webhook of `security_config` when ≥ `min_severity`. "Postura" (`services/security_posture.py`, `evaluate()` pure, tested in `test_security_posture.py`) reads each zone's settings, Bot Fight Mode and the rate-limit/custom-rule entrypoints over REST (token needs Zone Settings:Read, Zone WAF:Read, Bot Management:Read; what it can't read shows as "unknown" and isn't scored) and suggests copyable WAF expressions (geo Managed Challenge + rate limit). Like endpoint security, it lists residential IPs: never expose it under `/public/*`.
 
+Phase 2 additions:
+- **Backfill**: the first check of each endpoint per process (`backfill()`, `_backfilled`) pulls up to `BACKFILL_HOURS` (7 days) of missing hours, one day per query, newest first. It stops at the first day the plan refuses.
+- **More detectors**: hourly rows also store `uas` (User-Agent families via `ua_family()`, versions → `#`).
+  - `detect_new_uas()` flags never-seen clients with real volume, once there are ≥ `NEW_UA_MIN_HOURS` of UA history.
+  - `detect_spoofing()` flags an active integrator's UA pattern used from an IP that isn't one of its own. If the integrator registered no IPs, it only flags Tor or an unexpected country.
+- **Allowlist / mute**: table `security_allow_rules` (migration `018`); `type` is ip, ua (contains, case-sensitive) or kind. A rule can be per `endpoint_key` and can have `expires_at`.
+  - `apply_allow_to_live()` removes allowed traffic before the detectors run.
+  - `apply_allow_to_anomalies()` drops muted kinds and allowed IPs from the evidence.
+  - Routes: `GET/POST/DELETE /security/allow`.
+- **Repeat offenders**: `repeat_offenders()` takes IPs from incident evidence that show up in ≥2 incidents or on ≥2 endpoints, served by `GET /security/offenders?days=`.
+- **Weekly digest**: the `security_config` fields `digest_enabled`, `digest_weekday` and `digest_time` (UTC) drive the scheduler job `security_digest` (`rebuild_security_digest_job()`, restored in `lifespan`, rebuilt on save). The text comes from `digest_text()`. Routes: `GET /security/digest/preview` and `POST /security/digest/test`.
+- **Apply rules**: `POST /security/posture/apply {zone_id, kind: geo|ratelimit, threshold}` (`security_posture.apply_rule()`). It only creates or PATCHes the rule whose description is `RULE_DESC[kind]` ("[Deploy WM] …") in the zone's entrypoint, and never replaces other rules. The token needs Zone WAF: Edit.
+  - The geo rule (Managed Challenge) skips kind `api` endpoints, `cf.client.bot` and every registered integrator IP.
+  - The rate limit is path-only (Free plan), 10 s period and 10 s timeout.
+  - `_rule_state()` reports `applied`/`outdated` per suggestion.
+
 `services/bot_detection.py` is a pure scoring heuristic over GA4 realtime data (no IP/UA available there): each signal adds weight, total ≥4 → `likely`, ≥2 → `possible`. Cloudflare's non-search bot share is one extra signal. Below `MIN_USERS`/`CF_MIN_REQUESTS` signals are ignored as noise. GA4 users with unknown country (`(not set)`/`ZZ`) don't count as foreign traffic.
 
 GA4 results are also cached per property in `ga4_service` and stale data is returned on any error (needed to stay within quota). Keep that behavior if you touch the service.
@@ -205,6 +221,7 @@ Integrator ←→ Client (many-to-many via integrator_clients; traffic is only l
 IntegratorTrafficDay (client × integrator × UTC day) — stored integrator traffic for the monthly report
 ApiKey — programmatic access (hash only), acts with its role
 SecurityEndpointHour (endpoint key × UTC hour, baseline) · SecurityIncident (endpoint key + kind)
+SecurityAllowRule (ip | ua | kind, optional endpoint + expiry) — known traffic / muted anomalies
 IntegrationConfig (key/value store) — GA4 service account JSON, Cloudflare creds, ecosystem_peak_today
 NotificationConfig (singleton row) — Google Chat webhook + up to 3 daily notification times
 ```
