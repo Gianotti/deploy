@@ -711,6 +711,34 @@ export async function getSecurityDigestPreview(): Promise<string> {
 export async function testSecurityDigest(): Promise<void> {
   await api.post("/security/digest/test");
 }
+export type CheckStatus = "ok" | "warn" | "fail" | "unknown";
+export interface ExposureCheck { id: string; label: string; status: CheckStatus; detail: string; fix?: string }
+export interface DnsChange { change: "added" | "removed" | "unproxied" | "proxied"; type: string; name: string; content: string; proxied?: boolean }
+export interface ExposureZone {
+  zone: string; plan?: string | null; records?: number; dns_error?: string; email?: ExposureCheck[] | null;
+  ct_new: { id: number; issuer: string; names: string[]; unknown: string[]; logged: string }[]; ct_error?: string | null;
+}
+export interface ExposureSite {
+  host: string; api: boolean; probes: number; challenged?: boolean; headers_error?: string;
+  cert: { status: CheckStatus; detail: string; days_left: number | null; issuer: string; not_after: string | null };
+  headers?: ExposureCheck[]; exposed: { path: string; label: string }[];
+}
+export interface ExposureSpike {
+  integrator: string; client: string; day: string; requests: number; usual: number; reasons: string[];
+  new_paths?: { method: string; path: string; requests: number }[];
+}
+export interface SecurityExposure {
+  configured: boolean; running: boolean; error?: string; checked_at?: string; full_at?: string;
+  zones?: ExposureZone[]; sites?: ExposureSite[]; integrators?: ExposureSpike[];
+  posture_regressions?: { at: string; zone: string; checks: { id: string; label: string; before: string; now: string; detail: string }[] }[];
+  dns_log: { at: string; zone: string; changes: DnsChange[] }[];
+}
+export async function getSecurityExposure(): Promise<SecurityExposure> {
+  return (await api.get<SecurityExposure>("/security/exposure")).data;
+}
+export async function runExposureCheck(): Promise<void> {
+  await api.post("/security/exposure/check");
+}
 export async function updateSecurityWatched(data: { key: string; label: string | null; kind: SecurityKind; countries: string[] | null }): Promise<WatchedEndpoint[]> {
   return (await api.put<WatchedEndpoint[]>("/security/watched", data)).data;
 }

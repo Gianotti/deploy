@@ -55,7 +55,7 @@ npm run build    # also the only type check — there is no lint/tsc script
 npm run start
 ```
 
-There is no linter or formatter configured for either backend or frontend. Backend tests cover only pure functions with no DB or network: the rules engine (`test_engine.py`), CMO metrics (`test_executive.py`), GA4 bot heuristics (`test_bot_detection.py`), GA4 access merging (`test_ga4_access.py`) Cloudflare IP/UA classification (`test_cloudflare_classify.py`) Cloudflare live analytics summaries (`test_cloudflare_analytics.py`), security anomalies/posture (`test_security_anomalies.py`, `test_security_posture.py`), integrator traffic (`test_integrators.py`) the integrator monthly report (`test_integrator_monthly.py`) and API keys (`test_api_keys.py`). Keep new logic in these modules I/O-free so it stays testable the same way.
+There is no linter or formatter configured for either backend or frontend. Backend tests cover only pure functions with no DB or network: the rules engine (`test_engine.py`), CMO metrics (`test_executive.py`), GA4 bot heuristics (`test_bot_detection.py`), GA4 access merging (`test_ga4_access.py`) Cloudflare IP/UA classification (`test_cloudflare_classify.py`) Cloudflare live analytics summaries (`test_cloudflare_analytics.py`), security anomalies/posture/exposure (`test_security_anomalies.py`, `test_security_posture.py`, `test_security_exposure.py`), integrator traffic (`test_integrators.py`) the integrator monthly report (`test_integrator_monthly.py`) and API keys (`test_api_keys.py`). Keep new logic in these modules I/O-free so it stays testable the same way.
 
 ### Docker (full stack)
 
@@ -156,6 +156,16 @@ Phase 2 additions:
   - The geo rule (Managed Challenge) skips kind `api` endpoints, `cf.client.bot` and every registered integrator IP.
   - The rate limit is path-only (Free plan), 10 s period and 10 s timeout.
   - `_rule_state()` reports `applied`/`outdated` per suggestion.
+
+**Exposición** (`/security` → Exposición; router `api/endpoints/security_exposure.py`, prefix `/security/exposure`, admin only; pure logic in `services/security_exposure.py`, tested in `test_security_exposure.py`). The scheduler job `exposure_checks` runs every hour. Each run diffs every zone's DNS records against the snapshot in IntegrationConfig `security_dns_snapshot` (log in `security_dns_log`; NS/MX changes are high severity, and an A record losing its proxy counts as a change). It also compares the posture checks with `security_posture_last` and reports any that got worse. A full run every 23 h (or `POST /security/exposure/check`) also does the following:
+- TLS certificate expiry of every host (watched hosts plus each client's `monitored_hosts()`): ≤7 days is high, ≤14 is medium.
+- New certificates from crt.sh. The first run is only the baseline, and an alert fires only for names not in DNS. Seen ids are kept in `security_ct_seen`.
+- GETs to `PROBES` (.env, .git, backups…). A file counts as exposed only when the body matches the file's signature regex, so an SPA's catch-all 200 doesn't count.
+- Home security headers (`header_checks()`; CSP and framing are skipped for API hosts).
+- SPF/DKIM/DMARC per zone, read from the zone's DNS records.
+- Integrator spikes vs. their own complete `IntegratorTrafficDay` history (`integrator_spikes()`).
+
+Findings go through `security._record()` (same dedup and Chat notification). The tab state is in `security_exposure_state`. Probes send `probe_ua()` = `PROBE_UA` plus a random per-install token (`security_probe_token`), and `run_checks()` allowlists exactly that UA so our own probes are never flagged as a scanner. Reading DNS needs the token permission Zone → DNS → Read; without it the zone shows `dns_error` and the e-mail checks are empty.
 
 `services/bot_detection.py` is a pure scoring heuristic over GA4 realtime data (no IP/UA available there): each signal adds weight, total ≥4 → `likely`, ≥2 → `possible`. Cloudflare's non-search bot share is one extra signal. Below `MIN_USERS`/`CF_MIN_REQUESTS` signals are ignored as noise. GA4 users with unknown country (`(not set)`/`ZZ`) don't count as foreign traffic.
 

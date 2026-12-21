@@ -506,7 +506,15 @@ def repeat_offenders(incidents: list[dict], min_incidents: int = 2) -> list[dict
 
 KIND_NAMES = {"geo": "Países no esperados", "tor": "Tor", "volume": "Picos de tráfico", "enumeration": "Enumeración de IDs",
               "rate": "Ráfagas por IP", "automation": "Scripts/bots", "errors_4xx": "Errores 4xx", "errors_5xx": "Errores 5xx",
-              "scanner": "Escaneos", "new_ua": "Clientes nuevos", "spoofing": "Suplantación de integrador"}
+              "scanner": "Escaneos", "new_ua": "Clientes nuevos", "spoofing": "Suplantación de integrador",
+              "dns_change": "Cambios de DNS", "cert_expiry": "Certificado por vencer", "cert_new": "Certificados nuevos",
+              "exposed_file": "Archivos expuestos", "posture": "Postura empeoró", "integrator_spike": "Tráfico raro de integrador"}
+
+
+def incident_label(key: str, labels: dict[str, str]) -> str:
+    """Human name for an incident's endpoint key: a watched URL's label, an "A → B" key as is,
+    otherwise a host or zone."""
+    return labels.get(key) or (key if "→" in key else f"{key} (todo el sitio)")
 
 
 def digest_text(incidents: list[dict], offenders: list[dict], posture: list[dict], open_now: int, base_url: str = "") -> str:

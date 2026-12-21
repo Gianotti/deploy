@@ -36,6 +36,7 @@ from app.services import endpoint_security as es
 from app.services import security_anomalies as sa
 from app.services import security_posture as posture
 from app.services.google_chat import send_to_webhook
+from app.services.security_exposure import PROBE_UA
 
 router = APIRouter(prefix="/security", tags=["security"], dependencies=[Depends(require_admin)])
 
@@ -138,6 +139,18 @@ def update_watched(payload: WatchedUpdate, db: Session = Depends(get_db)):
 
 
 # ── Integrators and allowlist ─────────────────────────────────────────────────
+
+def probe_ua(db: Session) -> str:
+    """User-Agent of our own daily checks (Exposición). It carries a random per-install token so
+    an attacker can't copy a fixed string to hide a scan behind the allowlist."""
+    import secrets
+    row = db.query(IntegrationConfig).filter(IntegrationConfig.key == "security_probe_token").first()
+    if not row:
+        row = IntegrationConfig(key="security_probe_token", value=secrets.token_hex(8))
+        db.add(row)
+        db.commit()
+    return f"{PROBE_UA} ({row.value})"
+
 
 def integrators_brief(db: Session) -> list[dict]:
     rows = db.query(Integrator).filter(Integrator.active.is_(True)).all()
@@ -316,7 +329,7 @@ def run_checks() -> dict:
         now = sa.now_utc().replace(second=0, microsecond=0)
         since = now - timedelta(days=sa.BASELINE_DAYS + 1)
         integ = integrators_brief(db)
-        allow = allow_rules(db)
+        allow = allow_rules(db) + [{"type": "ua", "value": probe_ua(db), "endpoint_key": None, "expires_at": None}]
         histories = {w["key"]: _history(db, w["key"], since) for w in watched}
         starts = {w["key"]: sa.hours_to_fetch({h: d["complete"] for h, d in histories[w["key"]].items()}, now) for w in watched}
 
@@ -474,7 +487,7 @@ def incidents(status: str = "active", limit: int = 200, db: Session = Depends(ge
         q = q.filter(SecurityIncident.status == status)
     rows = q.order_by(SecurityIncident.last_seen.desc()).limit(max(1, min(limit, 1000))).all()
     labels = {w["key"]: w.get("label") or w["url"] for w in _watched(db)}
-    return [{**_incident_out(i), "endpoint_label": labels.get(i.endpoint_key) or f"{i.endpoint_key} (todo el sitio)"}
+    return [{**_incident_out(i), "endpoint_label": sa.incident_label(i.endpoint_key, labels)}
             for i in rows]
 
 
@@ -599,7 +612,7 @@ def _incident_dicts(db: Session, since: datetime) -> list[dict]:
     labels = {w["key"]: w.get("label") or w["url"] for w in _watched(db)}
     rows = db.query(SecurityIncident).filter(SecurityIncident.last_seen >= since).all()
     return [{**_incident_out(i), "last_seen": _as_utc(i.last_seen),
-             "endpoint_label": labels.get(i.endpoint_key) or f"{i.endpoint_key} (todo el sitio)"} for i in rows]
+             "endpoint_label": sa.incident_label(i.endpoint_key, labels)} for i in rows]
 
 
 @router.get("/offenders")

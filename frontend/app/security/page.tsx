@@ -11,17 +11,18 @@ import EndpointSecurity from "@/components/admin/EndpointSecurity";
 import { Sparkline } from "@/components/landing/parts";
 import {
   addSecurityAllow, addWatchedEndpoint, applyPostureRule, deleteSecurityAllow, deleteWatchedEndpoint, extractError,
-  getSecurityAllow, getSecurityConfig, getSecurityDigestPreview, getSecurityIncidents, getSecurityOffenders, getSecurityOverview,
+  getSecurityAllow, getSecurityConfig, getSecurityExposure, runExposureCheck, getSecurityDigestPreview, getSecurityIncidents, getSecurityOffenders, getSecurityOverview,
   getSecurityPosture, runSecurityCheck, saveSecurityConfig, testSecurityDigest, testSecurityNotify, updateSecurityIncident,
   updateSecurityWatched,
   type AllowType, type SecurityAllowRule, type SecurityAnomaly, type SecurityConfig, type SecurityEndpoint, type SecurityIncident,
+  type ExposureCheck, type SecurityExposure,
   type SecurityKind, type SecurityOffender, type SecurityOverview, type SecurityScan, type Severity, type ZonePosture,
 } from "@/lib/api";
 
-type Tab = "anomalies" | "incidents" | "offenders" | "posture" | "investigate" | "config";
+type Tab = "anomalies" | "incidents" | "offenders" | "posture" | "exposure" | "investigate" | "config";
 const TABS: { id: Tab; label: string }[] = [
   { id: "anomalies", label: "Anomalías" }, { id: "incidents", label: "Incidentes" }, { id: "offenders", label: "IPs reincidentes" },
-  { id: "posture", label: "Postura" },
+  { id: "posture", label: "Postura" }, { id: "exposure", label: "Exposición" },
   { id: "investigate", label: "Investigar" }, { id: "config", label: "Configuración" },
 ];
 const KIND_LABEL: Record<SecurityKind, string> = { login: "Login", payments: "Pagos", api: "API", public: "Público" };
@@ -45,6 +46,8 @@ const ANOMALY_KINDS: Record<string, string> = {
   geo: "Países no esperados", tor: "Tor", volume: "Picos de tráfico", enumeration: "Enumeración de IDs", rate: "Ráfagas por IP",
   automation: "Scripts/bots", errors_4xx: "Errores 4xx", errors_5xx: "Errores 5xx", scanner: "Escaneos",
   new_ua: "Clientes nuevos", spoofing: "Suplantación de integrador",
+  dns_change: "Cambios de DNS", cert_expiry: "Certificado por vencer", cert_new: "Certificados nuevos",
+  exposed_file: "Archivos expuestos", posture: "Postura empeoró", integrator_spike: "Tráfico raro de integrador",
 };
 const ALLOW_LABEL: Record<AllowType, string> = { ip: "IP", ua: "User-Agent contiene", kind: "Silenciar tipo" };
 const WEEKDAYS = ["Lunes", "Martes", "Miércoles", "Jueves", "Viernes", "Sábado", "Domingo"];
@@ -536,6 +539,168 @@ function PostureTab() {
   );
 }
 
+function CheckList({ checks }: { checks: ExposureCheck[] }) {
+  return (
+    <ul className="divide-y divide-gray-100 dark:divide-navy-700">
+      {checks.map((c) => (
+        <li key={c.id} className="py-1.5 flex gap-3">
+          <span className={`w-5 text-center font-bold ${CHECK_STYLE[c.status]}`}>{CHECK_ICON[c.status]}</span>
+          <div className="min-w-0">
+            <p className="text-sm text-gray-900 dark:text-white">{c.label}</p>
+            <p className="text-xs text-gray-500 dark:text-gray-400 break-words">{c.detail}{c.status !== "ok" && c.fix && <> — <span className="text-gray-600 dark:text-gray-300">{c.fix}</span></>}</p>
+          </div>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+const DNS_CHANGE: Record<string, string> = { added: "Nuevo", removed: "Borrado", unproxied: "Sin proxy", proxied: "Con proxy" };
+const fmtWhen = (iso?: string | null) => (iso ? new Date(iso).toLocaleString("es-AR", { dateStyle: "short", timeStyle: "short" }) : "—");
+
+/** DNS, certificates, our own sites, e-mail auth, posture regressions and integrator spikes. */
+function ExposureTab() {
+  const [data, setData] = useState<SecurityExposure | null>(null);
+  const [err, setErr] = useState("");
+  const load = useCallback(() => {
+    getSecurityExposure().then((d) => { setData(d); setErr(""); }).catch((e) => setErr(extractError(e)));
+  }, []);
+  useEffect(() => { load(); }, [load]);
+  useEffect(() => {
+    const t = setInterval(load, data?.running ? 4000 : 60000);
+    return () => clearInterval(t);
+  }, [load, data?.running]);
+  const run = async () => {
+    try { await runExposureCheck(); setData((d) => d && { ...d, running: true }); } catch (e) { setErr(extractError(e)); }
+  };
+  if (!data) return err ? <Notice tone="error">{err}</Notice> : <p className="text-sm text-gray-400">Cargando…</p>;
+  const zones = data.zones ?? [];
+  const sites = data.sites ?? [];
+  const exposed = sites.filter((s) => s.exposed.length);
+  return (
+    <div className="space-y-4">
+      <div className="flex items-center justify-between gap-3 flex-wrap">
+        <p className="text-sm text-gray-500 dark:text-gray-400">
+          DNS y postura se comparan cada hora; certificados, sitios, correo e integradores una vez por día.
+          Última revisión {fmtWhen(data.checked_at)} · completa {fmtWhen(data.full_at)}.
+        </p>
+        <button type="button" className="btn-primary" onClick={run} disabled={data.running}>{data.running ? "Revisando…" : "Revisar ahora"}</button>
+      </div>
+      {err && <Notice tone="error">{err}</Notice>}
+      {data.error && <Notice tone="warn">{data.error}</Notice>}
+      {!data.checked_at && !data.running && <Notice>Todavía no se hizo ninguna revisión. Tocá &quot;Revisar ahora&quot;.</Notice>}
+
+      <Card title={<><h3 className="font-semibold text-gray-900 dark:text-white">DNS</h3>
+        <p className="text-xs text-gray-500 dark:text-gray-400">Alerta si cambian registros: un NS o MX nuevo puede ser un secuestro del dominio o del correo.</p></>}>
+        <div className="flex flex-wrap gap-2">
+          {zones.map((z) => (
+            <span key={z.zone} className={`text-xs rounded-full border px-2.5 py-1 ${z.dns_error ? "border-red-200 text-red-500 dark:border-red-800" : "border-gray-200 dark:border-navy-700 text-gray-600 dark:text-gray-300"}`}
+                  title={z.dns_error}>
+              {z.zone} · {z.dns_error ? "sin acceso" : `${z.records ?? 0} registros`}
+            </span>
+          ))}
+        </div>
+        {zones.some((z) => z.dns_error) && (
+          <Notice tone="warn">No se pudo leer el DNS de algunas zonas. El token de Cloudflare necesita Zone → DNS → Read (solo lectura).</Notice>
+        )}
+        {data.dns_log.length ? (
+          <div className="space-y-3">
+            {data.dns_log.map((l, i) => (
+              <div key={i}>
+                <p className="text-xs font-semibold text-gray-500 dark:text-gray-400">{fmtWhen(l.at)} · {l.zone}</p>
+                <ul className="text-xs font-mono space-y-0.5 mt-1">
+                  {l.changes.map((c, j) => (
+                    <li key={j} className="break-all">
+                      <span className={c.change === "added" ? "text-green-600" : c.change === "removed" ? "text-red-500" : "text-orange-500"}>{DNS_CHANGE[c.change]}</span>{" "}
+                      {c.type} {c.name} → {c.content}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            ))}
+          </div>
+        ) : <p className="text-sm text-gray-400">Sin cambios registrados.</p>}
+      </Card>
+
+      <Card title={<><h3 className="font-semibold text-gray-900 dark:text-white">Certificados</h3>
+        <p className="text-xs text-gray-500 dark:text-gray-400">Vencimiento de cada sitio y certificados nuevos publicados en Certificate Transparency (crt.sh).</p></>}>
+        <div className="overflow-x-auto">
+          <table className="w-full text-sm">
+            <thead><tr className="text-left text-xs text-gray-500 dark:text-gray-400"><th className="py-1 pr-3">Host</th><th className="pr-3">Estado</th><th className="pr-3">Vence</th><th>Emisor</th></tr></thead>
+            <tbody className="divide-y divide-gray-100 dark:divide-navy-700">
+              {sites.map((s) => (
+                <tr key={s.host}>
+                  <td className="py-1.5 pr-3 font-mono text-xs">{s.host}</td>
+                  <td className={`pr-3 text-xs ${CHECK_STYLE[s.cert.status]}`}>{CHECK_ICON[s.cert.status]} {s.cert.detail}</td>
+                  <td className="pr-3 text-xs tabular-nums">{s.cert.not_after ? new Date(s.cert.not_after).toLocaleDateString("es-AR") : "—"}</td>
+                  <td className="text-xs text-gray-500">{s.cert.issuer || "—"}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+        {zones.filter((z) => z.ct_error).map((z) => <Notice key={z.zone} tone="warn">{z.zone}: {z.ct_error}</Notice>)}
+        {zones.some((z) => z.ct_new.length) ? (
+          <div className="space-y-2">
+            <p className="text-xs font-semibold uppercase text-gray-500 dark:text-gray-400">Certificados nuevos</p>
+            {zones.flatMap((z) => z.ct_new.map((c) => (
+              <div key={c.id} className="text-xs">
+                <span className="text-gray-500">{c.logged?.slice(0, 10)} · {c.issuer.replace(/^.*O=([^,]+).*$/, "$1")}</span>{" "}
+                <span className="font-mono break-all">{c.names.join(", ")}</span>
+                {c.unknown.length > 0 && <span className="ml-1 text-orange-500">(no está en el DNS: {c.unknown.join(", ")})</span>}
+              </div>
+            )))}
+          </div>
+        ) : <p className="text-sm text-gray-400">No se emitieron certificados nuevos desde la primera revisión.</p>}
+      </Card>
+
+      <Card title={<><h3 className="font-semibold text-gray-900 dark:text-white">Sitios</h3>
+        <p className="text-xs text-gray-500 dark:text-gray-400">Archivos sensibles publicados por error (.env, .git, backups…) y headers de seguridad de la home.</p></>}>
+        {exposed.length ? exposed.map((s) => (
+          <Notice key={s.host} tone="error"><b>{s.host}</b> expone: {s.exposed.map((e) => `${e.path} (${e.label})`).join(", ")}. Bloquealo ya y rotá lo que haya en esos archivos.</Notice>
+        )) : sites.length > 0 && <Notice>Ningún sitio expone los {sites[0]?.probes || 0} archivos que se prueban.</Notice>}
+        <div className="grid gap-4 md:grid-cols-2">
+          {sites.map((s) => (
+            <div key={s.host} className="rounded-xl border border-gray-200 dark:border-navy-700 p-3">
+              <p className="font-mono text-xs font-semibold mb-1">{s.host}{s.api && <span className="ml-2 font-sans text-gray-400">API</span>}</p>
+              {s.headers_error ? <p className="text-xs text-red-500">{s.headers_error}</p>
+                : s.headers && <CheckList checks={s.headers} />}
+              {s.challenged && <p className="text-xs text-gray-400 mt-1">Cloudflare desafió la revisión: algunos resultados pueden quedar incompletos.</p>}
+            </div>
+          ))}
+        </div>
+      </Card>
+
+      <Card title={<><h3 className="font-semibold text-gray-900 dark:text-white">Correo</h3>
+        <p className="text-xs text-gray-500 dark:text-gray-400">SPF, DKIM y DMARC de cada dominio: sin ellos cualquiera puede mandar mails haciéndose pasar por ustedes.</p></>}>
+        <div className="grid gap-4 md:grid-cols-2">
+          {zones.filter((z) => z.email?.length).map((z) => (
+            <div key={z.zone} className="rounded-xl border border-gray-200 dark:border-navy-700 p-3">
+              <p className="font-mono text-xs font-semibold mb-1">{z.zone}</p>
+              <CheckList checks={z.email!} />
+            </div>
+          ))}
+        </div>
+        {!zones.some((z) => z.email?.length) && <p className="text-sm text-gray-400">Sin datos: hace falta leer el DNS de las zonas.</p>}
+      </Card>
+
+      <Card title={<><h3 className="font-semibold text-gray-900 dark:text-white">Postura e integradores</h3>
+        <p className="text-xs text-gray-500 dark:text-gray-400">Ajustes de Cloudflare que empeoraron y días en que un integrador se salió de su patrón habitual.</p></>}>
+        {(data.posture_regressions ?? []).map((r, i) => (
+          <Notice key={i} tone="warn"><b>{r.zone}</b> · {fmtWhen(r.at)}: {r.checks.map((c) => `${c.label} (${c.before} → ${c.now})`).join(", ")}</Notice>
+        ))}
+        {(data.integrators ?? []).map((s, i) => (
+          <Notice key={`i${i}`} tone="warn">
+            <b>{s.integrator} → {s.client}</b> · {s.day}: {s.reasons.join("; ")}
+            {s.new_paths?.length ? <span className="block font-mono text-xs mt-1 break-all">{s.new_paths.map((p) => `${p.method} ${p.path} (${p.requests})`).join(", ")}</span> : null}
+          </Notice>
+        ))}
+        {!(data.posture_regressions ?? []).length && !(data.integrators ?? []).length && <p className="text-sm text-gray-400">Nada fuera de lo normal.</p>}
+      </Card>
+    </div>
+  );
+}
+
 function parseCountries(text: string): string[] {
   return Array.from(new Set(text.split(/[\s,;]+/).map((c) => c.trim().toUpperCase()).filter(Boolean)));
 }
@@ -851,6 +1016,7 @@ export default function SecurityPage() {
         {tab === "incidents" && <IncidentsTab onChange={() => { load(); loadOffenders(); }} />}
         {tab === "offenders" && <OffendersTab rows={offenders} onReload={loadOffenders} />}
         {tab === "posture" && <PostureTab />}
+        {tab === "exposure" && <ExposureTab />}
         {tab === "investigate" && <EndpointSecurity />}
         {tab === "config" && (data ? <ConfigTab endpoints={data.endpoints} onChange={load} allowRules={allowRules} onAllowChange={loadAllow} /> : null)}
       </div>

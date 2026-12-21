@@ -46,6 +46,9 @@ async def lifespan(app: FastAPI):
     scheduler.add_job(security_check_job, "interval", minutes=CHECK_EVERY_MIN, id="security_checks",
                       replace_existing=True, max_instances=1, coalesce=True,
                       next_run_time=_dt.utcnow() + _td(minutes=1))
+    from app.api.endpoints.security_exposure import exposure_job
+    scheduler.add_job(exposure_job, "interval", minutes=60, id="exposure_checks", replace_existing=True,
+                      max_instances=1, next_run_time=_dt.utcnow() + _td(minutes=3))
     from app.api.endpoints.security import load_config as load_security_config
     from app.scheduler import rebuild_security_digest_job
     db5 = SessionLocal()
