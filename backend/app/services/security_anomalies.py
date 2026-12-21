@@ -451,6 +451,7 @@ def detect(live: dict, expected: list[str], base: dict, kind: str, window_minute
 
 # ── What Cloudflare already stopped ───────────────────────────────────────────
 MITIGATED_SHARE = 0.9       # an anomaly whose traffic Cloudflare stopped at least this much is not an alarm
+MITIGATED_KEEP = 0.7        # once stopped, it stays "stopped" until the share falls below this (no flapping)
 MITIGATED_NOTE = 0.2        # below MITIGATED_SHARE but above this, the detail says how much was stopped
 
 
@@ -510,6 +511,15 @@ def mark_mitigated(anomalies: list[dict], live: dict, window_minutes: int = 15, 
             a["detail"] += f" Cloudflare ya frenó el {_pct(share)}; el resto pasó."
         out.append(a)
     return out
+
+
+def keep_mitigated(anomaly: dict, was_mitigated: bool) -> dict:
+    """Hysteresis: an incident already marked as stopped stays so while Cloudflare stops ≥ MITIGATED_KEEP."""
+    share = anomaly["evidence"].get("cf_mitigated_share")
+    if not was_mitigated or anomaly.get("mitigated") or share is None or share < MITIGATED_KEEP:
+        return anomaly
+    return {**anomaly, "mitigated": True, "severity": "low",
+            "evidence": {**anomaly["evidence"], "mitigated": True, "original_severity": anomaly["severity"]}}
 
 
 def scanner_findings(rows: list[dict], host: str = "", uses_php: bool = False, mitigation: dict | None = None) -> dict:
@@ -584,6 +594,19 @@ def chat_text(endpoint_label: str, anomaly: dict, escalated: bool = False, base_
     ips = anomaly["evidence"].get("ips") or []
     if ips:
         lines.append("IPs: " + ", ".join(f"{i['ip']} ({i.get('country') or '?'})" for i in ips[:5]))
+    if base_url:
+        lines.append(f"{base_url.rstrip('/')}/security")
+    return "\n".join(lines)
+
+
+def stopped_text(endpoint_label: str, anomaly: dict, base_url: str = "") -> str:
+    """Short follow-up for an incident that was alerted and that Cloudflare now stops."""
+    share = anomaly["evidence"].get("cf_mitigated_share")
+    lines = [f"🛡️ *Seguridad — ahora frenado por Cloudflare*",
+             f"*{anomaly['title']}* — {endpoint_label}",
+             f"Cloudflare ya bloquea o desafía el {_pct(share)} de este tráfico: no hace falta actuar." if share is not None
+             else "Cloudflare ya bloquea o desafía este tráfico: no hace falta actuar.",
+             "Si deja de frenarlo, vuelve a llegar la alerta."]
     if base_url:
         lines.append(f"{base_url.rstrip('/')}/security")
     return "\n".join(lines)

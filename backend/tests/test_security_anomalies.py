@@ -351,3 +351,19 @@ def test_fetch_mitigation_falls_back_only_on_plan_refusal(monkeypatch):
     assert es.fetch_mitigation("t", "z1", {})["mode"] == "origin" and calls == [True, False, False]
     monkeypatch.setattr(es.cf, "_graphql", lambda *a: {"errors": [{"message": "rate limited"}]})
     assert es.fetch_mitigation("t", "z2", {}) is None and es._mit_unsupported["z2"] == set()
+
+
+def test_stopped_text():
+    a = {"title": "Enumeración de IDs desde 1 IP(s)", "evidence": {"cf_mitigated_share": 0.97}}
+    t = sa.stopped_text("Login", a, "https://x.com")
+    assert "ahora frenado por Cloudflare" in t and "Enumeración de IDs desde 1 IP(s)* — Login" in t
+    assert "97%" in t and t.endswith("https://x.com/security")
+
+
+def test_keep_mitigated_hysteresis():
+    a = {"kind": "rate", "severity": "high", "title": "t", "detail": "d", "evidence": {"cf_mitigated_share": 0.8}}
+    assert sa.keep_mitigated(a, False) is a
+    kept = sa.keep_mitigated(a, True)
+    assert kept["mitigated"] and kept["severity"] == "low" and kept["evidence"]["original_severity"] == "high"
+    low = {**a, "evidence": {"cf_mitigated_share": 0.5}}
+    assert not sa.keep_mitigated(low, True).get("mitigated")

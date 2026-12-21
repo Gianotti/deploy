@@ -302,7 +302,12 @@ def _record(db: Session, cfg: SecurityConfig, key: str, label: str, anomaly: dic
     last = (db.query(SecurityIncident).filter(SecurityIncident.fingerprint == fp)
             .order_by(SecurityIncident.id.desc()).first())
     existing = {"status": last.status, "severity": last.severity, "last_seen": _as_utc(last.last_seen)} if last else None
+    was = json.loads(last.evidence or "{}") if last and last.status != "resolved" else {}
+    anomaly = sa.keep_mitigated(anomaly, bool(was.get("mitigated")))
     decision = sa.merge_decision(existing, anomaly, now)
+    # Was it alerted before and is Cloudflare stopping it only now? → one short "now stopped" message
+    newly_stopped = (decision != "new" and anomaly.get("mitigated") and not was.get("mitigated")
+                     and sa.should_notify(last.severity, cfg.min_severity))
     if decision == "new":
         if last and last.status != "resolved":     # stale: the new occurrence replaces it
             last.status, last.resolved_at, last.resolved_by = "resolved", now, "auto"
@@ -323,6 +328,8 @@ def _record(db: Session, cfg: SecurityConfig, key: str, label: str, anomaly: dic
     if (decision in ("new", "escalate") and cfg.webhook_url and not anomaly.get("mitigated")
             and sa.should_notify(anomaly["severity"], cfg.min_severity)):
         send_to_webhook(cfg.webhook_url, sa.chat_text(label, anomaly, decision == "escalate", cfg.base_url))
+    elif newly_stopped and cfg.webhook_url:
+        send_to_webhook(cfg.webhook_url, sa.stopped_text(label, anomaly, cfg.base_url))
 
 
 def _live_summary(live: dict, expected: list[str]) -> dict:
