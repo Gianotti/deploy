@@ -36,6 +36,7 @@ from app.models.security import SecurityAllowRule, SecurityEndpointHour, Securit
 from app.services import cloudflare_service as cf
 from app.services import endpoint_security as es
 from app.services import security_anomalies as sa
+from app.services import security_geo as geo
 from app.services import security_posture as posture
 from app.services import security_report as srep
 from app.services.google_chat import send_to_webhook
@@ -266,6 +267,76 @@ def fetch_scan(creds: dict, host: str, end: datetime, uses_php: bool = False) ->
     return sa.scanner_findings(rows, host, uses_php, mit)
 
 
+# ── Blocked countries (whole host, what Cloudflare stopped) ──────────────────
+
+_BLOCKED_DIMS = {"action": "edgeResponseStatus securityAction", "origin": "edgeResponseStatus originResponseStatus"}
+_BLOCKED_QUERY = """query($z:String!,$f:ZoneHttpRequestsAdaptiveGroupsFilter_InputObject!){viewer{zones(filter:{zoneTag:$z}){
+ c: httpRequestsAdaptiveGroups(limit:5000,orderBy:[count_DESC],filter:$f){count dimensions{datetimeHour clientCountryName %(d)s}}
+ u: httpRequestsAdaptiveGroups(limit:5000,orderBy:[count_DESC],filter:$f){count dimensions{datetimeHour clientCountryName userAgent %(d)s}}
+ i: httpRequestsAdaptiveGroups(limit:5000,orderBy:[count_DESC],filter:$f){count dimensions{datetimeHour clientCountryName clientIP %(d)s}}
+}}}"""
+_BLOCKED_EMPTY = {"total": 0, "countries": {}, "actions": {}, "uas": {}, "ips": {}}
+_blocked_backfilled: set[str] = set()
+_blocked_mode: dict[str, str] = {}          # host → mode last used
+_blocked_errors: dict[str, str] = {}        # host → last sync error
+
+
+def fetch_blocked(creds: dict, host: str, start: datetime, end: datetime) -> dict[str, dict] | None:
+    """What Cloudflare stopped on the whole host in [start, end), per hour. Only 403/429 at the edge
+    are asked for (a block, a challenge or a rate limit answer with them), then `is_mitigated()` keeps
+    the ones Cloudflare itself produced. None when the plan can't tell (same modes as mitigation)."""
+    zone = _zone_for(creds, host)
+    bad = es._mit_unsupported.setdefault(zone["id"], set())
+    f = {"datetime_geq": cf._iso(start), "datetime_lt": cf._iso(end), "clientRequestHTTPHost": host,
+         "edgeResponseStatus_in": sorted(es.EDGE_STOP_STATUSES)}
+    for mode, dims in _BLOCKED_DIMS.items():
+        if mode in bad:
+            continue
+        d = cf._graphql(creds["api_token"], _BLOCKED_QUERY % {"d": dims}, {"z": zone["id"], "f": f})
+        if d.get("errors") or not d.get("data"):
+            text = json.dumps(d.get("errors")).lower()
+            if not any(w in text for w in es._PLAN_REFUSALS):
+                raise RuntimeError(f"Cloudflare GraphQL: {text[:300]}")
+            bad.add(mode)
+            continue
+        _blocked_mode[host] = mode
+        return geo.compact_blocked(d["data"]["viewer"]["zones"][0], mode)
+    return None
+
+
+def sync_blocked(db: Session, creds: dict, host: str, now: datetime) -> None:
+    """Stores the missing hours of the last day; once per process also pulls back up to 7 days, one
+    day per query, stopping where the plan's retention ends."""
+    key = geo.KEY_PREFIX + host
+    hist = _history(db, key, now - timedelta(days=sa.BACKFILL_HOURS // 24 + 1))
+    start = sa.hours_to_fetch({h: d["complete"] for h, d in hist.items()}, now)
+    if start:
+        try:
+            hours = fetch_blocked(creds, host, start, now)
+        except RuntimeError:
+            hours = fetch_blocked(creds, host, max(start, now.replace(minute=0, second=0, microsecond=0) - timedelta(hours=3)), now)
+        if hours is None:
+            return
+        _store_hours(db, key, hours, start, now, empty=_BLOCKED_EMPTY)
+    if host in _blocked_backfilled:
+        return
+    _blocked_backfilled.add(host)
+    end = now.replace(minute=0, second=0, microsecond=0) - timedelta(hours=23)
+    while end > now - timedelta(hours=sa.BACKFILL_HOURS):
+        a = end - timedelta(hours=24)
+        if all(hist.get(a + timedelta(hours=i), {}).get("complete") for i in range(24)):
+            end = a
+            continue
+        try:
+            hours = fetch_blocked(creds, host, a, end)
+        except RuntimeError:
+            break
+        if hours is None:
+            break
+        _store_hours(db, key, hours, a, now, end, empty=_BLOCKED_EMPTY)
+        end = a
+
+
 # ── Checks ────────────────────────────────────────────────────────────────────
 
 def _as_utc(d: datetime) -> datetime:
@@ -279,14 +350,14 @@ def _history(db: Session, key: str, since: datetime) -> dict[datetime, dict]:
 
 
 def _store_hours(db: Session, key: str, hours: dict[str, dict], start: datetime, now: datetime,
-                 end: datetime | None = None) -> None:
+                 end: datetime | None = None, empty: dict | None = None) -> None:
     """Upserts [start, end) (default: up to the current hour); hours with no rows are stored as 0."""
     existing = {_as_utc(r.hour): r for r in db.query(SecurityEndpointHour)
                 .filter(SecurityEndpointHour.endpoint_key == key, SecurityEndpointHour.hour >= start).all()}
     h = start
     top = now.replace(minute=0, second=0, microsecond=0) if end is None else end - timedelta(hours=1)
     while h <= top:
-        data = hours.get(cf._iso(h)) or {"requests": 0, "countries": {}, "status": {}, "scripted": 0}
+        data = hours.get(cf._iso(h)) or empty or {"requests": 0, "countries": {}, "status": {}, "scripted": 0}
         complete = h + timedelta(hours=1) <= now - INGEST_LAG
         row = existing.get(h)
         if row is None:
@@ -398,6 +469,14 @@ def run_checks() -> dict:
         with ThreadPoolExecutor(max_workers=3) as pool:
             fetched = dict(zip([w["key"] for w in watched], pool.map(fetch, watched)))
             scans = list(pool.map(scan, hosts))
+
+        for host in hosts:      # sequential: each one writes to the DB session
+            try:
+                sync_blocked(db, creds, host, now)
+                _blocked_errors.pop(host, None)
+            except Exception as e:
+                _blocked_errors[host] = str(e)[:300]
+                print(f"[security] blocked countries {host} failed: {e}")
 
         endpoints = {}
         for w in watched:
@@ -657,6 +736,23 @@ def _incident_dicts(db: Session, since: datetime) -> list[dict]:
     rows = db.query(SecurityIncident).filter(SecurityIncident.last_seen >= since).all()
     return [{**_incident_out(i), "last_seen": _as_utc(i.last_seen),
              "endpoint_label": sa.incident_label(i.endpoint_key, labels)} for i in rows]
+
+
+@router.get("/geo")
+def blocked_countries(days: int = 7, db: Session = Depends(get_db)):
+    """Top countries Cloudflare blocked on the watched hosts, new ones, risers and country hops."""
+    days = max(1, min(days, 30))
+    now = sa.now_utc()
+    hosts = sorted({w["host"] for w in _watched(db)})
+    since = now - timedelta(days=max(2 * days, 8))
+    per_host = {h: {k: d for k, d in _history(db, geo.KEY_PREFIX + h, since).items()} for h in hosts}
+    out = geo.summary(geo.merge_hosts(per_host), now, days)
+    stored = [min(v) for v in per_host.values() if v]
+    out["hosts"] = [{"host": h, "blocked": sum(d.get("total") or 0 for k, d in per_host[h].items() if k >= now - timedelta(days=days)),
+                     "mode": _blocked_mode.get(h), "error": _blocked_errors.get(h)} for h in hosts]
+    out["since"] = cf._iso(min(stored)) if stored else None
+    out["days"] = days
+    return out
 
 
 @router.get("/offenders")

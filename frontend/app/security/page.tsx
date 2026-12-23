@@ -10,7 +10,7 @@ import AuthGuard from "@/components/AuthGuard";
 import EndpointSecurity from "@/components/admin/EndpointSecurity";
 import { Sparkline } from "@/components/landing/parts";
 import {
-  addSecurityAllow, addWatchedEndpoint, applyPostureRule, deleteSecurityAllow, deleteWatchedEndpoint, extractError,
+  addSecurityAllow, addWatchedEndpoint, getBlockedCountries, type BlockedCountries, applyPostureRule, deleteSecurityAllow, deleteWatchedEndpoint, extractError,
   getSecurityAllow, getSecurityConfig, getSecurityExposure, runExposureCheck, getSecurityDigestPreview, getSecurityIncidents, getSecurityOffenders, getSecurityOverview,
   getSecurityPosture, getSecurityReportPreview, runSecurityCheck, testSecurityReport, saveSecurityConfig, testSecurityDigest, testSecurityNotify, updateSecurityIncident,
   updateSecurityWatched,
@@ -19,9 +19,10 @@ import {
   type SecurityKind, type SecurityOffender, type SecurityReportPreview, type SecurityOverview, type SecurityScan, type Severity, type ZonePosture,
 } from "@/lib/api";
 
-type Tab = "anomalies" | "incidents" | "offenders" | "posture" | "exposure" | "investigate" | "config";
+type Tab = "anomalies" | "incidents" | "offenders" | "geo" | "posture" | "exposure" | "investigate" | "config";
 const TABS: { id: Tab; label: string }[] = [
   { id: "anomalies", label: "Anomalías" }, { id: "incidents", label: "Incidentes" }, { id: "offenders", label: "IPs reincidentes" },
+  { id: "geo", label: "Países bloqueados" },
   { id: "posture", label: "Postura" }, { id: "exposure", label: "Exposición" },
   { id: "investigate", label: "Investigar" }, { id: "config", label: "Configuración" },
 ];
@@ -480,6 +481,147 @@ function OffendersTab({ rows, onReload }: { rows: SecurityOffender[] | null; onR
             </tbody>
           </table>
         </div>
+      )}
+    </div>
+  );
+}
+
+const nfmt = (n: number) => n.toLocaleString("es-AR");
+
+function Change({ r }: { r: BlockedCountries["ranking"]["rows"][number] }) {
+  if (r.new) return <span className="text-xs font-medium text-orange-500">nuevo</span>;
+  if (r.change == null) return <span className="text-xs text-gray-400">—</span>;
+  const pct = Math.round(r.change * 100);
+  const tone = pct >= 50 ? "text-red-500" : pct <= -30 ? "text-green-600 dark:text-green-400" : "text-gray-500 dark:text-gray-400";
+  return <span className={`text-xs tabular-nums ${tone}`}>{pct > 0 ? "▲" : pct < 0 ? "▼" : ""} {Math.abs(pct)}%</span>;
+}
+
+function GeoTab() {
+  const [days, setDays] = useState(7);
+  const [data, setData] = useState<BlockedCountries | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+  useEffect(() => {
+    let live = true;
+    setErr(null);
+    getBlockedCountries(days).then((d) => { if (live) setData(d); }).catch((e) => { if (live) setErr(extractError(e)); });
+    return () => { live = false; };
+  }, [days]);
+  const csv = () => {
+    if (!data) return;
+    const lines = [["País", "Código", "Bloqueados", "% del total", "Período anterior", "Cambio %", "Pico IPs/hora", "Primera vez"].join(";"),
+      ...data.ranking.rows.map((r) => [countryName(r.country), r.country, r.blocked, Math.round(r.share * 100), r.previous,
+        r.change == null ? "" : Math.round(r.change * 100), r.peak_ips_hour, r.first_seen ?? ""].join(";"))];
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(new Blob(["\ufeff" + lines.join("\n")], { type: "text/csv;charset=utf-8" }));
+    a.download = `paises-bloqueados-${days}d.csv`; a.click(); URL.revokeObjectURL(a.href);
+  };
+  const r = data?.ranking;
+  const max = r?.rows[0]?.blocked || 1;
+  const noMode = data && data.hosts.length > 0 && data.hosts.every((h) => !h.mode && !h.blocked);
+  return (
+    <div className="space-y-4">
+      <div className="flex items-center justify-between gap-3 flex-wrap">
+        <p className="text-sm text-gray-500 dark:text-gray-400 max-w-2xl">
+          Lo que Cloudflare bloqueó, desafió o limitó en los hosts vigilados, por país. Se guarda por hora en cada revisión,
+          así se ven patrones aunque Cloudflare guarde pocos días.
+        </p>
+        <div className="flex items-center gap-2">
+          {[1, 7, 30].map((d) => (
+            <button key={d} type="button" onClick={() => setDays(d)}
+                    className={`px-3 py-1.5 rounded-lg text-sm ${days === d ? "bg-accent text-white" : "bg-gray-100 dark:bg-navy-800 text-gray-600 dark:text-gray-300"}`}>
+              {d === 1 ? "24 h" : `${d} días`}
+            </button>
+          ))}
+          {data && r && r.rows.length > 0 && <button type="button" className="text-sm text-accent" onClick={csv}>CSV</button>}
+        </div>
+      </div>
+      {err && <Notice tone="error">{err}</Notice>}
+      {!data ? (!err && <p className="text-sm text-gray-400">Cargando…</p>) : (
+        <>
+          {data.hosts.filter((h) => h.error).map((h) => <Notice key={h.host} tone="warn">{h.host}: {h.error}</Notice>)}
+          {noMode && <Notice tone="warn">Todavía no hay datos: se llenan en cada revisión (cada 10 min). Si sigue vacío, el plan de Cloudflare no informa lo que frena.</Notice>}
+          {data.since && <p className="text-xs text-gray-400">Datos guardados desde {when(data.since)}{days > 1 && new Date(data.since) > new Date(Date.now() - days * 864e5) ? " (el período todavía no está completo)" : ""}.</p>}
+
+          <div className="grid gap-3 sm:grid-cols-3">
+            <div className="card p-4">
+              <p className="text-xs text-gray-400">Requests frenados</p>
+              <p className="text-2xl font-semibold tabular-nums text-gray-900 dark:text-white">{nfmt(r!.total)}</p>
+              <p className="text-xs text-gray-500">anterior: {nfmt(r!.previous_total)}</p>
+              {r!.series.length > 1 && <Sparkline points={r!.series.map((s) => ({ requests: s.blocked }))} className="h-8 w-full mt-2" />}
+            </div>
+            <div className="card p-4">
+              <p className="text-xs text-gray-400">Países distintos</p>
+              <p className="text-2xl font-semibold tabular-nums text-gray-900 dark:text-white">{r!.countries}</p>
+              {data.new_countries.length > 0 && (
+                <p className="text-xs text-orange-500 mt-1">Nuevos en 24 h: {data.new_countries.map((c) => `${flag(c.country)} ${c.country}`).join(" · ")}</p>
+              )}
+            </div>
+            <div className="card p-4">
+              <p className="text-xs text-gray-400">Subidas fuertes (24 h vs. su día habitual)</p>
+              {data.risers.length ? data.risers.slice(0, 4).map((x) => (
+                <p key={x.country} className="text-sm"><span title={countryName(x.country)}>{flag(x.country)} {x.country}</span>
+                  <span className="text-red-500 tabular-nums"> ×{x.ratio}</span>
+                  <span className="text-xs text-gray-400"> ({nfmt(x.blocked)} vs. ~{nfmt(x.usual_day)}/día)</span></p>
+              )) : <p className="text-sm text-gray-500 mt-1">Ninguna.</p>}
+            </div>
+          </div>
+
+          <div className="card overflow-x-auto">
+            <table className="w-full text-sm">
+              <thead className="text-xs text-gray-400 text-left">
+                <tr><th className="py-2 px-3 font-medium">#</th><th className="px-3 font-medium">País</th>
+                  <th className="px-3 font-medium text-right">Frenados</th><th className="px-3 font-medium w-1/4" />
+                  <th className="px-3 font-medium text-right">vs. anterior</th><th className="px-3 font-medium text-right" title="Máximo de IPs distintas en una hora">IPs/hora</th>
+                  <th className="px-3 font-medium">Tendencia</th></tr>
+              </thead>
+              <tbody>
+                {r!.rows.map((x, i) => (
+                  <tr key={x.country} className="border-t border-gray-100 dark:border-navy-700">
+                    <td className="py-2 px-3 text-gray-400 tabular-nums">{i + 1}</td>
+                    <td className="px-3 whitespace-nowrap">{x.country ? `${flag(x.country)} ${countryName(x.country)}` : "Desconocido"}</td>
+                    <td className="px-3 text-right tabular-nums">{nfmt(x.blocked)}<span className="text-xs text-gray-400"> · {Math.round(x.share * 100)}%</span></td>
+                    <td className="px-3"><div className="h-1.5 rounded bg-gray-100 dark:bg-navy-800"><div className="h-1.5 rounded bg-red-400" style={{ width: `${(x.blocked / max) * 100}%` }} /></div></td>
+                    <td className="px-3 text-right"><Change r={x} /></td>
+                    <td className="px-3 text-right tabular-nums">{x.peak_ips_hour || "—"}</td>
+                    <td className="px-3 w-28">{x.series.length > 1 ? <Sparkline points={x.series.map((s) => ({ requests: s.blocked }))} className="h-5 w-24" /> : null}</td>
+                  </tr>
+                ))}
+                {!r!.rows.length && <tr><td colSpan={7} className="py-4 px-3 text-gray-500">Cloudflare no frenó nada en este período.</td></tr>}
+              </tbody>
+            </table>
+          </div>
+
+          <div className="space-y-2">
+            <h3 className="text-sm font-semibold text-gray-900 dark:text-white">Saltos de país (últimas 48 h)</h3>
+            <p className="text-xs text-gray-500 dark:text-gray-400">
+              El mismo cliente (familia de User-Agent) frenado desde un país y, cuando deja ese, aparece desde otro: típico de proxies o VPN
+              rotando para esquivar reglas geográficas. Si un país que operás aparece en la cadena, conviene frenar por User-Agent o por tasa, no por país.
+            </p>
+            {!data.hops.length ? <Notice>No se detectaron saltos de país.</Notice> : data.hops.map((h) => (
+              <div key={h.family} className="card p-3 space-y-2">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <p className="text-sm font-mono text-gray-900 dark:text-white break-all">{h.family}</p>
+                  <p className="text-xs text-gray-500">{h.countries} países · {nfmt(h.blocked)} frenados</p>
+                </div>
+                <div className="flex items-center gap-1.5 flex-wrap text-sm">
+                  {h.sequence.map((s, i) => (
+                    <span key={`${s.country}-${s.from}`} className="inline-flex items-center gap-1.5">
+                      {i > 0 && <span className="text-gray-400">→</span>}
+                      <span className="rounded-lg bg-gray-100 dark:bg-navy-800 px-2 py-1" title={`${countryName(s.country)}: ${when(s.from)} – ${when(s.to)}`}>
+                        {flag(s.country)} {s.country} <span className="text-xs text-gray-500 tabular-nums">{nfmt(s.blocked)}</span>
+                        <span className="block text-[11px] text-gray-400">{when(s.from)}</span>
+                      </span>
+                    </span>
+                  ))}
+                </div>
+              </div>
+            ))}
+          </div>
+
+          {data.hosts.length > 1 && (
+            <p className="text-xs text-gray-400">Por host: {data.hosts.map((h) => `${h.host} ${nfmt(h.blocked)}`).join(" · ")}</p>
+          )}
+        </>
       )}
     </div>
   );
@@ -1156,6 +1298,7 @@ export default function SecurityPage() {
         {tab === "anomalies" && (data ? <AnomaliesTab data={data} onCheck={check} /> : !err && <p className="text-sm text-gray-400">Cargando…</p>)}
         {tab === "incidents" && <IncidentsTab onChange={() => { load(); loadOffenders(); }} />}
         {tab === "offenders" && <OffendersTab rows={offenders} onReload={loadOffenders} />}
+        {tab === "geo" && <GeoTab />}
         {tab === "posture" && <PostureTab />}
         {tab === "exposure" && <ExposureTab />}
         {tab === "investigate" && <EndpointSecurity />}

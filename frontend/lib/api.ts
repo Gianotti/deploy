@@ -718,6 +718,25 @@ export async function addSecurityAllow(data: { type: AllowType; value: string; e
 export async function deleteSecurityAllow(id: number): Promise<void> {
   await api.delete(`/security/allow/${id}`);
 }
+export interface BlockedCountryRow {
+  country: string; blocked: number; share: number; previous: number; change: number | null; new: boolean;
+  peak_ips_hour: number; first_seen: string | null; series: { t: string; blocked: number }[];
+}
+export interface CountryHop {
+  family: string; hops: number; countries: number; blocked: number;
+  sequence: { country: string; blocked: number; from: string; to: string }[];
+}
+export interface BlockedCountries {
+  days: number; since: string | null;
+  ranking: { total: number; previous_total: number; countries: number; rows: BlockedCountryRow[]; series: { t: string; blocked: number }[] };
+  new_countries: { country: string; blocked: number }[];
+  risers: { country: string; blocked: number; usual_day: number; ratio: number }[];
+  hops: CountryHop[];
+  hosts: { host: string; blocked: number; mode: "action" | "origin" | null; error: string | null }[];
+}
+export async function getBlockedCountries(days = 7): Promise<BlockedCountries> {
+  return (await api.get<BlockedCountries>("/security/geo", { params: { days } })).data;
+}
 export async function getSecurityOffenders(days = 30): Promise<SecurityOffender[]> {
   return (await api.get<SecurityOffender[]>("/security/offenders", { params: { days } })).data;
 }
