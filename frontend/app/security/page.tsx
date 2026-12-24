@@ -10,7 +10,8 @@ import AuthGuard from "@/components/AuthGuard";
 import EndpointSecurity from "@/components/admin/EndpointSecurity";
 import { Sparkline } from "@/components/landing/parts";
 import {
-  addSecurityAllow, addWatchedEndpoint, getBlockedCountries, type BlockedCountries, applyPostureRule, deleteSecurityAllow, deleteWatchedEndpoint, extractError,
+  addSecurityAllow, addWatchedEndpoint, getBlockedCountries, type BlockedCountries,
+  getFirewallEvents, getFirewallStats, syncFirewall, type FirewallEvent, type FirewallFilters, type FirewallStats, applyPostureRule, deleteSecurityAllow, deleteWatchedEndpoint, extractError,
   getSecurityAllow, getSecurityConfig, getSecurityExposure, runExposureCheck, getSecurityDigestPreview, getSecurityIncidents, getSecurityOffenders, getSecurityOverview,
   getSecurityPosture, getSecurityReportPreview, runSecurityCheck, testSecurityReport, saveSecurityConfig, testSecurityDigest, testSecurityNotify, updateSecurityIncident,
   updateSecurityWatched,
@@ -19,9 +20,10 @@ import {
   type SecurityKind, type SecurityOffender, type SecurityReportPreview, type SecurityOverview, type SecurityScan, type Severity, type ZonePosture,
 } from "@/lib/api";
 
-type Tab = "anomalies" | "incidents" | "offenders" | "geo" | "posture" | "exposure" | "investigate" | "config";
+type Tab = "anomalies" | "incidents" | "offenders" | "firewall" | "geo" | "posture" | "exposure" | "investigate" | "config";
 const TABS: { id: Tab; label: string }[] = [
   { id: "anomalies", label: "Anomalías" }, { id: "incidents", label: "Incidentes" }, { id: "offenders", label: "IPs reincidentes" },
+  { id: "firewall", label: "Firewall / WAF" },
   { id: "geo", label: "Países bloqueados" },
   { id: "posture", label: "Postura" }, { id: "exposure", label: "Exposición" },
   { id: "investigate", label: "Investigar" }, { id: "config", label: "Configuración" },
@@ -494,6 +496,303 @@ function Change({ r }: { r: BlockedCountries["ranking"]["rows"][number] }) {
   const pct = Math.round(r.change * 100);
   const tone = pct >= 50 ? "text-red-500" : pct <= -30 ? "text-green-600 dark:text-green-400" : "text-gray-500 dark:text-gray-400";
   return <span className={`text-xs tabular-nums ${tone}`}>{pct > 0 ? "▲" : pct < 0 ? "▼" : ""} {Math.abs(pct)}%</span>;
+}
+
+function downloadCsv(name: string, header: string[], rows: (string | number | null)[][]) {
+  const esc = (v: string | number | null) => { const s = String(v ?? ""); return /[;"\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s; };
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob(["\ufeff" + [header, ...rows].map((r) => r.map(esc).join(";")).join("\n")], { type: "text/csv;charset=utf-8" }));
+  a.download = name; a.click(); URL.revokeObjectURL(a.href);
+}
+
+const FW_MODE: Record<string, string> = {
+  firewall: "eventos del firewall de Cloudflare (con regla y Ray ID)",
+  action: "inferido de lo que Cloudflare frenó (acción y servicio, sin nombre de regla)",
+  origin: "inferido de los 403/429 en el borde (sin nombre de regla)",
+};
+
+function BarList({ title, rows, onPick, render }: {
+  title: string; rows: { key: string; events: number; ips?: number; label?: string }[];
+  onPick?: (key: string) => void; render?: (key: string) => React.ReactNode;
+}) {
+  const max = rows[0]?.events || 1;
+  return (
+    <div className="card p-3 space-y-1.5 min-w-0">
+      <p className="text-xs font-medium text-gray-400">{title}</p>
+      {!rows.length && <p className="text-sm text-gray-500">—</p>}
+      {rows.slice(0, 8).map((r) => (
+        <button key={r.key} type="button" disabled={!onPick} onClick={() => onPick?.(r.key)}
+                className="block w-full text-left group disabled:cursor-default" title={onPick ? "Filtrar el log" : undefined}>
+          <div className="flex items-baseline justify-between gap-2 text-sm">
+            <span className="truncate group-enabled:group-hover:text-accent">{render ? render(r.key) : (r.label ?? r.key)}</span>
+            <span className="tabular-nums text-xs text-gray-500 shrink-0">{nfmt(r.events)}{r.ips != null && <span className="text-gray-400"> · {nfmt(r.ips)} IPs</span>}</span>
+          </div>
+          <div className="h-1 rounded bg-gray-100 dark:bg-navy-800"><div className="h-1 rounded bg-red-400" style={{ width: `${(r.events / max) * 100}%` }} /></div>
+        </button>
+      ))}
+    </div>
+  );
+}
+
+function FirewallTab() {
+  const [days, setDays] = useState(7);
+  const [host, setHost] = useState("");
+  const [data, setData] = useState<FirewallStats | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+  const [onlyRecurrent, setOnlyRecurrent] = useState(false);
+  const [filters, setFilters] = useState<FirewallFilters>({});
+  const [log, setLog] = useState<{ total: number; rows: FirewallEvent[] } | null>(null);
+  const [logBusy, setLogBusy] = useState(false);
+  const [syncing, setSyncing] = useState(false);
+
+  const load = useCallback(() => {
+    setErr(null);
+    getFirewallStats(days, host).then(setData).catch((e) => setErr(extractError(e)));
+  }, [days, host]);
+  useEffect(() => { load(); }, [load]);
+
+  const f = useMemo(() => ({ ...filters, host: filters.host ?? host }), [filters, host]);
+  useEffect(() => {
+    let live = true;
+    setLogBusy(true);
+    getFirewallEvents(days, f).then((r) => { if (live) setLog(r); }).catch((e) => { if (live) setErr(extractError(e)); })
+      .finally(() => { if (live) setLogBusy(false); });
+    return () => { live = false; };
+  }, [days, f]);
+
+  const more = async () => {
+    if (!log) return;
+    setLogBusy(true);
+    try {
+      const r = await getFirewallEvents(days, f, log.rows.length);
+      setLog({ total: r.total, rows: [...log.rows, ...r.rows] });
+    } catch (e) { setErr(extractError(e)); } finally { setLogBusy(false); }
+  };
+  const sync = async () => {
+    setSyncing(true);
+    try { await syncFirewall(); setTimeout(() => { load(); setSyncing(false); setFilters((x) => ({ ...x })); }, 8000); }
+    catch (e) { setErr(extractError(e)); setSyncing(false); }
+  };
+  const pick = (k: keyof FirewallFilters) => (v: string) => {
+    setFilters((x) => ({ ...x, [k]: v }));
+    document.getElementById("fw-log")?.scrollIntoView({ behavior: "smooth" });
+  };
+
+  const t = data?.totals;
+  const ips = data ? (onlyRecurrent ? data.ips.filter((r) => r.recurrent) : data.ips) : [];
+  const actionKeys = data?.by_action.map((a) => a.action) ?? [];
+  const sourceKeys = data?.by_source.map((a) => a.source) ?? [];
+  const label = (k: string) => data?.by_action.find((a) => a.action === k)?.label ?? k;
+  const chips = Object.entries(filters).filter(([, v]) => v !== undefined && v !== "" && v !== false);
+
+  return (
+    <div className="space-y-4">
+      <div className="flex items-center justify-between gap-3 flex-wrap">
+        <p className="text-sm text-gray-500 dark:text-gray-400 max-w-2xl">
+          Log del firewall y del WAF de Cloudflare guardado en la base cada 10 min, para tener historia más allá de lo que guarda Cloudflare
+          ({35} días). Sirve para ver qué reglas trabajan, qué IPs vuelven una y otra vez y si alguna regla frena a un integrador.
+        </p>
+        <div className="flex items-center gap-2 flex-wrap">
+          {[1, 7, 30].map((d) => (
+            <button key={d} type="button" onClick={() => setDays(d)}
+                    className={`px-3 py-1.5 rounded-lg text-sm ${days === d ? "bg-accent text-white" : "bg-gray-100 dark:bg-navy-800 text-gray-600 dark:text-gray-300"}`}>
+              {d === 1 ? "24 h" : `${d} días`}
+            </button>
+          ))}
+          {data && data.host_options.length > 1 && (
+            <select className="field !py-1.5 !w-auto text-sm" value={host} onChange={(e) => { setHost(e.target.value); setFilters((x) => ({ ...x, host: undefined })); }}>
+              <option value="">Todos los hosts</option>
+              {data.host_options.map((h) => <option key={h} value={h}>{h}</option>)}
+            </select>
+          )}
+          <button type="button" className="btn-secondary !py-1.5 text-sm" onClick={sync} disabled={syncing || data?.running}>
+            {syncing || data?.running ? "Sincronizando…" : "Sincronizar ahora"}
+          </button>
+        </div>
+      </div>
+      {err && <Notice tone="error">{err}</Notice>}
+      {!data ? (!err && <p className="text-sm text-gray-400">Cargando…</p>) : !data.configured ? <Notice tone="warn">Cloudflare no está configurado.</Notice> : (
+        <>
+          <div className="text-xs text-gray-400 space-y-0.5">
+            {data.zones.map((z) => (
+              <p key={z.id}>{z.name}: {z.mode ? FW_MODE[z.mode] : "sin datos todavía"}{z.synced_at && ` · sincronizado ${when(z.synced_at)}`}
+                {z.truncated && " · hubo más de 10.000 grupos en un tramo, algunos quedaron afuera"}
+                {z.error && <span className="text-red-500"> · {z.error}</span>}</p>
+            ))}
+            {!data.zones.length && <p>Todavía no se sincronizó ninguna zona (se usan las zonas de las URLs vigiladas).</p>}
+            {data.since && <p>Log guardado desde {when(data.since)}.</p>}
+          </div>
+
+          {t!.integrators_hit > 0 && (
+            <Notice tone="warn">
+              El firewall frenó a {t!.integrators_hit} IP(s) de integradores: {data.integrator_ips.map((r) => `${r.ip} (${r.integrator}, ${nfmt(r.stopped)})`).join(" · ")}.
+              Revisá si la regla debería excluirlos.
+            </Notice>
+          )}
+
+          <div className="grid gap-3 grid-cols-2 lg:grid-cols-5">
+            {[["Eventos", t!.events], ["Frenados", t!.stopped], ["IPs distintas", t!.ips],
+              ["IPs recurrentes", t!.recurrent], ["Siguen intentando (24 h)", t!.persistent]].map(([k, v]) => (
+              <div key={k as string} className="card p-3">
+                <p className="text-xs text-gray-400">{k}</p>
+                <p className="text-xl font-semibold tabular-nums text-gray-900 dark:text-white">{nfmt(v as number)}</p>
+                {k === "IPs recurrentes" && t!.events > 0 && <p className="text-xs text-gray-500">{Math.round((t!.recurrent_events / t!.events) * 100)}% de los eventos</p>}
+              </div>
+            ))}
+          </div>
+          {data.series.length > 1 && (
+            <div className="card p-3">
+              <p className="text-xs text-gray-400 mb-1">Eventos por {days === 1 ? "hora" : "día"}</p>
+              <Sparkline points={data.series.map((s) => ({ requests: s.events }))} className="h-12 w-full" />
+              <div className="flex justify-between text-[11px] text-gray-400"><span>{data.series[0].t.slice(0, 13).replace("T", " ")}</span><span>{data.series[data.series.length - 1].t.slice(0, 13).replace("T", " ")}</span></div>
+            </div>
+          )}
+
+          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+            <BarList title="Acción" rows={data.by_action.map((a) => ({ key: a.action, label: a.label, events: a.events }))} onPick={pick("action")} />
+            <BarList title="Servicio de Cloudflare" rows={data.by_source.map((a) => ({ key: a.source, label: a.label, events: a.events, ips: a.ips }))} onPick={pick("source")} />
+            <BarList title="Reglas" rows={data.rules.map((r) => ({ key: r.rule, label: r.rule, events: r.events, ips: r.ips }))}
+                     onPick={data.rules.some((r) => r.rule !== r.source) ? pick("rule") : undefined} />
+            <BarList title="Países" rows={data.countries} onPick={pick("country")}
+                     render={(c) => c ? `${flag(c)} ${countryName(c)}` : "Desconocido"} />
+            {data.asns.length > 0 && <BarList title="Redes (ASN)" rows={data.asns} onPick={pick("q")} />}
+            <BarList title="Hosts" rows={data.hosts} onPick={pick("host")} />
+            <BarList title="Paths más frenados" rows={data.paths} onPick={pick("q")} render={(k) => <span className="font-mono text-xs">{k}</span>} />
+            <BarList title="User-Agents más frenados" rows={data.uas} onPick={pick("q")} render={(k) => <span className="font-mono text-xs">{k}</span>} />
+          </div>
+
+          <div className="space-y-2">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <h3 className="text-sm font-semibold text-gray-900 dark:text-white">IPs frenadas</h3>
+              <div className="flex items-center gap-3">
+                <label className="text-sm text-gray-500 flex items-center gap-1.5">
+                  <input type="checkbox" checked={onlyRecurrent} onChange={(e) => setOnlyRecurrent(e.target.checked)} /> Solo recurrentes
+                </label>
+                <button type="button" className="text-sm text-accent" onClick={() => downloadCsv(`firewall-ips-${days}d.csv`,
+                  ["IP", "País", "ASN", "Eventos", "Frenados", "Días activa", "Horas activa", "Primera vez", "Última vez", "Recurrente", "Sigue intentando", "Acciones", "Reglas", "Hosts", "Integrador"],
+                  ips.map((r) => [r.ip, r.country, r.asn_name, r.events, r.stopped, r.days_active, r.hours_active, r.first_seen, r.last_seen,
+                    r.recurrent ? "sí" : "no", r.persistent ? "sí" : "no", Object.keys(r.actions).map(label).join(", "), r.rules.join(", "), r.hosts.join(", "), r.integrator ?? ""]))}>CSV</button>
+              </div>
+            </div>
+            <p className="text-xs text-gray-500 dark:text-gray-400">
+              Recurrente: aparece en 2 o más días, o en 3 o más horas distintas separadas por al menos 6 h. &quot;Sigue intentando&quot;: es recurrente y apareció en las últimas 24 h.
+            </p>
+            {data.block.expression && (
+              <div className="rounded-xl border border-gray-200 dark:border-navy-700 p-3 space-y-1.5">
+                <div className="flex items-start justify-between gap-3">
+                  <div>
+                    <p className="text-sm font-medium text-gray-900 dark:text-white">Regla para bloquear las {data.block.included} IPs recurrentes</p>
+                    <p className="text-xs text-gray-500 dark:text-gray-400">
+                      Sin integradores ni IPs permitidas. Security → WAF → Custom rules → Block.
+                      {data.block.left_out > 0 && ` No entran ${data.block.left_out} más por el límite de 4096 caracteres: para todas, cargalas en una lista (Manage Account → Configurations → Lists) y usá "ip.src in $nombre".`}
+                    </p>
+                  </div>
+                  <div className="flex gap-1.5"><Copy text={data.block.expression} />{data.block.left_out > 0 && <Copy text={data.block.list} />}</div>
+                </div>
+                <pre className="text-xs font-mono bg-gray-50 dark:bg-navy-900 rounded-lg p-2 whitespace-pre-wrap break-all max-h-32 overflow-y-auto">{data.block.expression}</pre>
+              </div>
+            )}
+            <div className="card overflow-x-auto">
+              <table className="w-full text-sm">
+                <thead className="text-xs text-gray-400 text-left">
+                  <tr><th className="py-2 px-3 font-medium">IP</th><th className="px-3 font-medium">País</th>
+                    <th className="px-3 font-medium text-right">Eventos</th><th className="px-3 font-medium text-right" title="Días / horas con eventos">Días · horas</th>
+                    <th className="px-3 font-medium">Primera / última</th><th className="px-3 font-medium">Acciones · reglas</th><th /></tr>
+                </thead>
+                <tbody>
+                  {ips.slice(0, 150).map((r) => (
+                    <tr key={r.ip} className="border-t border-gray-100 dark:border-navy-700 align-top">
+                      <td className="py-2 px-3 font-mono whitespace-nowrap">
+                        {r.ip}
+                        <span className="font-sans ml-1.5 space-x-1">
+                          {r.persistent ? <span className="text-[11px] rounded bg-red-100 text-red-700 dark:bg-red-900/40 dark:text-red-300 px-1">sigue intentando</span>
+                            : r.recurrent && <span className="text-[11px] rounded bg-orange-100 text-orange-700 dark:bg-orange-900/40 dark:text-orange-300 px-1">recurrente</span>}
+                        </span>
+                        {r.integrator && <p className="font-sans text-xs text-accent">IP de {r.integrator}</p>}
+                        {r.asn_name && <p className="font-sans text-xs text-gray-400 max-w-[16rem] truncate">{r.asn_name}</p>}
+                      </td>
+                      <td className="px-3 whitespace-nowrap">{r.country ? `${flag(r.country)} ${r.country}` : "—"}</td>
+                      <td className="px-3 text-right tabular-nums">{nfmt(r.events)}{r.stopped < r.events && <p className="text-xs text-gray-400">{nfmt(r.stopped)} frenados</p>}</td>
+                      <td className="px-3 text-right tabular-nums">{r.days_active} · {r.hours_active}</td>
+                      <td className="px-3 text-xs whitespace-nowrap">{when(r.first_seen)}<br />{when(r.last_seen)}</td>
+                      <td className="px-3 text-xs">{Object.keys(r.actions).map(label).join(", ")}{r.rules.length > 0 && <p className="text-gray-400">{r.rules.join(" · ")}</p>}</td>
+                      <td className="px-3 text-right whitespace-nowrap space-x-2">
+                        <button type="button" className="text-xs text-accent" onClick={() => pick("ip")(r.ip)}>Log</button>
+                        <AllowIpButton ip={r.ip} />
+                      </td>
+                    </tr>
+                  ))}
+                  {!ips.length && <tr><td colSpan={7} className="py-4 px-3 text-gray-500">Sin eventos en este período.</td></tr>}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div id="fw-log" className="space-y-2 scroll-mt-4">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <h3 className="text-sm font-semibold text-gray-900 dark:text-white">Log {log && <span className="font-normal text-gray-400">· {nfmt(log.total)} eventos</span>}</h3>
+              {log && log.rows.length > 0 && (
+                <button type="button" className="text-sm text-accent" onClick={() => downloadCsv(`firewall-log-${days}d.csv`,
+                  ["Fecha (UTC)", "Acción", "Servicio", "Regla", "IP", "País", "ASN", "Host", "Método", "Path", "User-Agent", "Cantidad", "Ray ID", "Integrador"],
+                  log.rows.map((e) => [e.at, e.action_label, e.source_label, e.rule, e.ip, e.country, e.asn_name, e.host, e.method, e.path, e.ua, e.count, e.ray, e.integrator]))}>
+                  CSV ({nfmt(log.rows.length)} cargados)
+                </button>
+              )}
+            </div>
+            <div className="flex items-center gap-2 flex-wrap">
+              <input className="field !py-1.5 !w-36 text-sm font-mono" placeholder="IP" value={filters.ip ?? ""} onChange={(e) => setFilters((x) => ({ ...x, ip: e.target.value || undefined }))} />
+              <select className="field !py-1.5 !w-auto text-sm" value={filters.action ?? ""} onChange={(e) => setFilters((x) => ({ ...x, action: e.target.value || undefined }))}>
+                <option value="">Toda acción</option>{actionKeys.map((a) => <option key={a} value={a}>{label(a)}</option>)}
+              </select>
+              <select className="field !py-1.5 !w-auto text-sm" value={filters.source ?? ""} onChange={(e) => setFilters((x) => ({ ...x, source: e.target.value || undefined }))}>
+                <option value="">Todo servicio</option>{sourceKeys.map((s) => <option key={s} value={s}>{data.by_source.find((x) => x.source === s)?.label ?? s}</option>)}
+              </select>
+              <input className="field !py-1.5 !w-48 text-sm" placeholder="Path, User-Agent, regla, ASN…" value={filters.q ?? ""} onChange={(e) => setFilters((x) => ({ ...x, q: e.target.value || undefined }))} />
+              <label className="text-sm text-gray-500 flex items-center gap-1.5">
+                <input type="checkbox" checked={!!filters.only_stopped} onChange={(e) => setFilters((x) => ({ ...x, only_stopped: e.target.checked || undefined }))} /> Solo frenados
+              </label>
+              {chips.length > 0 && <button type="button" className="text-xs text-accent" onClick={() => setFilters({})}>Limpiar filtros</button>}
+            </div>
+            {chips.some(([k]) => k === "host" || k === "rule" || k === "country") && (
+              <p className="text-xs text-gray-500">Filtrando por {chips.filter(([k]) => ["host", "rule", "country"].includes(k)).map(([k, v]) => `${k === "host" ? "host" : k === "rule" ? "regla" : "país"} ${String(v)}`).join(", ")}</p>
+            )}
+            <div className="card overflow-x-auto">
+              <table className="w-full text-sm">
+                <thead className="text-xs text-gray-400 text-left">
+                  <tr><th className="py-2 px-3 font-medium">Cuándo</th><th className="px-3 font-medium">Acción</th><th className="px-3 font-medium">Servicio · regla</th>
+                    <th className="px-3 font-medium">IP</th><th className="px-3 font-medium">Request</th></tr>
+                </thead>
+                <tbody>
+                  {log?.rows.map((e, i) => (
+                    <tr key={`${e.at}-${e.ip}-${i}`} className="border-t border-gray-100 dark:border-navy-700 align-top">
+                      <td className="py-2 px-3 text-xs whitespace-nowrap">{when(e.at)}{e.count > 1 && <p className="text-gray-400">×{nfmt(e.count)} en 5 min</p>}</td>
+                      <td className={`px-3 text-xs whitespace-nowrap ${e.stopped ? "text-red-600 dark:text-red-400" : "text-gray-500"}`}>{e.action_label}</td>
+                      <td className="px-3 text-xs">{e.source_label}{e.rule && <p className="text-gray-400 max-w-[14rem] truncate" title={e.rule}>{e.rule}</p>}</td>
+                      <td className="px-3 font-mono text-xs whitespace-nowrap">
+                        <button type="button" className="hover:text-accent" onClick={() => setFilters((x) => ({ ...x, ip: e.ip }))}>{e.ip}</button>
+                        <span className="font-sans text-gray-400"> {e.country && flag(e.country)} {e.country}</span>
+                        {e.integrator && <p className="font-sans text-accent">IP de {e.integrator}</p>}
+                        {e.asn_name && <p className="font-sans text-gray-400 max-w-[12rem] truncate">{e.asn_name}</p>}
+                      </td>
+                      <td className="px-3 text-xs min-w-[16rem]">
+                        <p className="font-mono break-all"><span className="text-gray-400">{e.method}</span> {e.host}{e.path}</p>
+                        {e.ua && <p className="text-gray-400 truncate max-w-[28rem]" title={e.ua}>{e.ua}</p>}
+                        {e.ray && <p className="text-gray-400 font-mono">Ray {e.ray}</p>}
+                      </td>
+                    </tr>
+                  ))}
+                  {log && !log.rows.length && <tr><td colSpan={5} className="py-4 px-3 text-gray-500">Sin eventos con estos filtros.</td></tr>}
+                </tbody>
+              </table>
+            </div>
+            {log && log.rows.length < log.total && log.rows.length < 5000 && (
+              <button type="button" className="btn-secondary !py-1.5 text-sm" onClick={more} disabled={logBusy}>{logBusy ? "Cargando…" : "Cargar más"}</button>
+            )}
+          </div>
+        </>
+      )}
+    </div>
+  );
 }
 
 function GeoTab() {
@@ -1298,6 +1597,7 @@ export default function SecurityPage() {
         {tab === "anomalies" && (data ? <AnomaliesTab data={data} onCheck={check} /> : !err && <p className="text-sm text-gray-400">Cargando…</p>)}
         {tab === "incidents" && <IncidentsTab onChange={() => { load(); loadOffenders(); }} />}
         {tab === "offenders" && <OffendersTab rows={offenders} onReload={loadOffenders} />}
+        {tab === "firewall" && <FirewallTab />}
         {tab === "geo" && <GeoTab />}
         {tab === "posture" && <PostureTab />}
         {tab === "exposure" && <ExposureTab />}

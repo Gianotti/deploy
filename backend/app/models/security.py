@@ -53,3 +53,32 @@ class SecurityAllowRule(Base):
     expires_at = Column(DateTime(timezone=True), nullable=True)
     created_by = Column(String, nullable=True)
     created_at = Column(DateTime(timezone=True), nullable=False)
+
+
+class SecurityFirewallEvent(Base):
+    """Cloudflare firewall / WAF log ("Firewall / WAF" in /security), kept HISTORY days beyond
+    Cloudflare's own retention. `origin` firewall = one row per event (firewallEventsAdaptive,
+    fingerprint = zone|rayName); action/origin = rows inferred from edge 403/429 when the plan
+    doesn't expose firewall events, grouped per 5 minutes (`count` > 1). `stopped` = Cloudflare
+    blocked/challenged it (not log/skip/allow/challenge solved). Lists residential IPs: admin only."""
+    __tablename__ = "security_firewall_events"
+
+    id = Column(Integer, primary_key=True)
+    fingerprint = Column(String, nullable=False, unique=True)
+    zone = Column(String, nullable=False, index=True)
+    occurred_at = Column(DateTime(timezone=True), nullable=False, index=True)
+    ip = Column(String, nullable=False, index=True)
+    country = Column(String(8), nullable=False, default="")
+    asn = Column(Integer, nullable=True)
+    asn_name = Column(String, nullable=True)
+    action = Column(String(48), nullable=False)
+    source = Column(String(48), nullable=False, default="")
+    rule_id = Column(String, nullable=True)
+    rule = Column(String, nullable=True)
+    host = Column(String, nullable=False, default="")
+    method = Column(String(16), nullable=False, default="")
+    path = Column(Text, nullable=False, default="")
+    ua = Column(Text, nullable=False, default="")
+    count = Column(Integer, nullable=False, default=1)
+    stopped = Column(Boolean, nullable=False, default=True)
+    origin = Column(String(16), nullable=False, default="firewall")

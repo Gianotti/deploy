@@ -734,6 +734,41 @@ export interface BlockedCountries {
   hops: CountryHop[];
   hosts: { host: string; blocked: number; mode: "action" | "origin" | null; error: string | null }[];
 }
+export interface FwCount { key: string; events: number; ips?: number }
+export interface FwIp {
+  ip: string; events: number; stopped: number; days_active: number; hours_active: number; first_seen: string; last_seen: string;
+  recurrent: boolean; persistent: boolean; country: string; asn_name: string; actions: Record<string, number>;
+  sources: Record<string, number>; rules: string[]; hosts: string[]; integrator: string | null; allowed: boolean;
+}
+export interface FirewallStats {
+  days: number; since: string | null; synced_at: string | null; running: boolean; configured: boolean; host_options: string[];
+  totals: { events: number; stopped: number; ips: number; recurrent: number; persistent: number; recurrent_events: number; integrators_hit: number };
+  series: { t: string; events: number; stopped: number }[];
+  by_action: { action: string; label: string; events: number; stopped: boolean }[];
+  by_source: { source: string; label: string; events: number; ips: number }[];
+  rules: { rule: string; source: string; events: number; stopped: number; ips: number }[];
+  countries: FwCount[]; asns: FwCount[]; hosts: FwCount[]; paths: FwCount[]; uas: FwCount[];
+  ips: FwIp[]; integrator_ips: FwIp[];
+  block: { expression: string | null; included: number; left_out: number; list: string };
+  zones: { id: string; name: string; mode?: "firewall" | "action" | "origin" | null; error?: string; cursor?: string; synced_at?: string; truncated?: boolean }[];
+}
+export interface FirewallEvent {
+  at: string; ip: string; country: string; asn: number | null; asn_name: string | null; action: string; action_label: string;
+  source: string; source_label: string; rule: string | null; rule_id: string | null; host: string; method: string; path: string;
+  ua: string; count: number; stopped: boolean; origin: string; ray: string | null; integrator: string | null;
+}
+export interface FirewallFilters {
+  ip?: string; action?: string; source?: string; host?: string; rule?: string; country?: string; q?: string; only_stopped?: boolean;
+}
+export async function getFirewallStats(days = 7, host = ""): Promise<FirewallStats> {
+  return (await api.get<FirewallStats>("/security/firewall", { params: { days, host } })).data;
+}
+export async function getFirewallEvents(days: number, f: FirewallFilters, offset = 0, limit = 100): Promise<{ total: number; rows: FirewallEvent[] }> {
+  return (await api.get("/security/firewall/events", { params: { days, ...f, offset, limit } })).data;
+}
+export async function syncFirewall(): Promise<void> {
+  await api.post("/security/firewall/sync");
+}
 export async function getBlockedCountries(days = 7): Promise<BlockedCountries> {
   return (await api.get<BlockedCountries>("/security/geo", { params: { days } })).data;
 }
