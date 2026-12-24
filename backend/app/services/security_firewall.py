@@ -10,11 +10,14 @@ Statistics (`summarize()`) take rows already grouped by SQL:
 - `dims`: {ip, action, source, rule, country, asn_name, host, events, stopped}.
 An IP is *recurrent* when it shows up on ≥ RECURRENT_DAYS distinct days or in ≥ RECURRENT_HOURS
 distinct hours spread over ≥ RECURRENT_SPAN_HOURS; *persistent* when it is recurrent and was still
-seen in the last 24 h (it keeps trying although Cloudflare stops it).
+seen in the last 24 h (it keeps trying although Cloudflare stops it); *top recurrent* when it is in
+the TOP_RECURRENT_SHARE (10%) of recurrent IPs with the most distinct hours (then days, then events),
+at least one when there is any recurrent IP.
 """
 from __future__ import annotations
 
 import hashlib
+import math
 from datetime import datetime, timedelta, timezone
 
 from app.services.endpoint_security import is_mitigated
@@ -24,6 +27,7 @@ MAX_UA = 400
 RECURRENT_DAYS = 2
 RECURRENT_HOURS = 3
 RECURRENT_SPAN_HOURS = 6
+TOP_RECURRENT_SHARE = 0.10
 TOP_IPS = 300
 EXPR_MAX = 4000            # Cloudflare custom rule expressions are limited to 4096 characters
 
@@ -227,7 +231,18 @@ def summarize(ip_hours: list[dict], dims: list[dict], now: datetime, days: int,
         })
     rows.sort(key=lambda r: (-r["events"], r["ip"]))
     recurrent = [r for r in rows if r["recurrent"]]
-    candidates = [r["ip"] for r in recurrent if r["stopped"] and not r["integrator"] and not r["allowed"]]
+    ranked = sorted(recurrent, key=lambda r: (-r["hours_active"], -r["days_active"], -r["events"], r["ip"]))
+    top = ranked[:math.ceil(len(ranked) * TOP_RECURRENT_SHARE)]
+    top_ips = {r["ip"] for r in top}
+    for r in rows:
+        r["top_recurrent"] = r["ip"] in top_ips
+
+    def blockable(items: list[dict]) -> list[str]:
+        return [r["ip"] for r in items if r["stopped"] and not r["integrator"] and not r["allowed"]]
+
+    candidates = blockable(recurrent)
+    listed = rows[:TOP_IPS]
+    listed += [r for r in top if r not in listed]       # the top recurrent always reach the table
 
     def sets_to_counts(items: list[dict]) -> list[dict]:
         return [{**x, "ips": len(x["ips"])} for x in items]
@@ -238,6 +253,8 @@ def summarize(ip_hours: list[dict], dims: list[dict], now: datetime, days: int,
         "totals": {"events": total, "stopped": sum(r["stopped"] for r in rows), "ips": len(rows),
                    "recurrent": len(recurrent), "persistent": sum(1 for r in recurrent if r["persistent"]),
                    "recurrent_events": sum(r["events"] for r in recurrent),
+                   "top_recurrent": len(top), "top_recurrent_events": sum(r["events"] for r in top),
+                   "top_recurrent_min_hours": top[-1]["hours_active"] if top else 0,
                    "integrators_hit": sum(1 for r in rows if r["integrator"])},
         "series": sorted(series.values(), key=lambda s: s["t"]),
         "by_action": _top(by_action, 20),
@@ -246,7 +263,8 @@ def summarize(ip_hours: list[dict], dims: list[dict], now: datetime, days: int,
         "countries": sets_to_counts(_top(countries, 25)),
         "asns": sets_to_counts(_top(asns, 25)),
         "hosts": sets_to_counts(_top(hosts, 25)),
-        "ips": rows[:TOP_IPS],
+        "ips": listed,
         "integrator_ips": [r for r in rows if r["integrator"]][:50],
         "block": block_expression(candidates),
+        "block_top": block_expression(blockable(top)),
     }

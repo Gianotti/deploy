@@ -737,19 +737,21 @@ export interface BlockedCountries {
 export interface FwCount { key: string; events: number; ips?: number }
 export interface FwIp {
   ip: string; events: number; stopped: number; days_active: number; hours_active: number; first_seen: string; last_seen: string;
-  recurrent: boolean; persistent: boolean; country: string; asn_name: string; actions: Record<string, number>;
+  recurrent: boolean; persistent: boolean; top_recurrent: boolean; country: string; asn_name: string; actions: Record<string, number>;
   sources: Record<string, number>; rules: string[]; hosts: string[]; integrator: string | null; allowed: boolean;
 }
+export interface FwBlock { expression: string | null; included: number; left_out: number; list: string }
 export interface FirewallStats {
   days: number; since: string | null; synced_at: string | null; running: boolean; configured: boolean; host_options: string[];
-  totals: { events: number; stopped: number; ips: number; recurrent: number; persistent: number; recurrent_events: number; integrators_hit: number };
+  totals: { events: number; stopped: number; ips: number; recurrent: number; persistent: number; recurrent_events: number; integrators_hit: number;
+    top_recurrent: number; top_recurrent_events: number; top_recurrent_min_hours: number };
   series: { t: string; events: number; stopped: number }[];
   by_action: { action: string; label: string; events: number; stopped: boolean }[];
   by_source: { source: string; label: string; events: number; ips: number }[];
   rules: { rule: string; source: string; events: number; stopped: number; ips: number }[];
   countries: FwCount[]; asns: FwCount[]; hosts: FwCount[]; paths: FwCount[]; uas: FwCount[];
   ips: FwIp[]; integrator_ips: FwIp[];
-  block: { expression: string | null; included: number; left_out: number; list: string };
+  block: FwBlock; block_top: FwBlock;
   zones: { id: string; name: string; mode?: "firewall" | "action" | "origin" | null; error?: string; cursor?: string; synced_at?: string; truncated?: boolean }[];
 }
 export interface FirewallEvent {

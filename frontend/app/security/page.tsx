@@ -539,7 +539,7 @@ function FirewallTab() {
   const [host, setHost] = useState("");
   const [data, setData] = useState<FirewallStats | null>(null);
   const [err, setErr] = useState<string | null>(null);
-  const [onlyRecurrent, setOnlyRecurrent] = useState(false);
+  const [ipView, setIpView] = useState<"all" | "recurrent" | "top">("all");
   const [filters, setFilters] = useState<FirewallFilters>({});
   const [log, setLog] = useState<{ total: number; rows: FirewallEvent[] } | null>(null);
   const [logBusy, setLogBusy] = useState(false);
@@ -579,7 +579,9 @@ function FirewallTab() {
   };
 
   const t = data?.totals;
-  const ips = data ? (onlyRecurrent ? data.ips.filter((r) => r.recurrent) : data.ips) : [];
+  const ips = !data ? [] : ipView === "recurrent" ? data.ips.filter((r) => r.recurrent)
+    : ipView === "top" ? data.ips.filter((r) => r.top_recurrent).sort((a, b) => b.hours_active - a.hours_active || b.days_active - a.days_active || b.events - a.events)
+    : data.ips;
   const actionKeys = data?.by_action.map((a) => a.action) ?? [];
   const sourceKeys = data?.by_source.map((a) => a.source) ?? [];
   const label = (k: string) => data?.by_action.find((a) => a.action === k)?.label ?? k;
@@ -630,13 +632,18 @@ function FirewallTab() {
             </Notice>
           )}
 
-          <div className="grid gap-3 grid-cols-2 lg:grid-cols-5">
+          <div className="grid gap-3 grid-cols-2 sm:grid-cols-3 lg:grid-cols-6">
             {[["Eventos", t!.events], ["Frenados", t!.stopped], ["IPs distintas", t!.ips],
-              ["IPs recurrentes", t!.recurrent], ["Siguen intentando (24 h)", t!.persistent]].map(([k, v]) => (
+              ["IPs recurrentes", t!.recurrent], ["Más recurrentes (top 10%)", t!.top_recurrent], ["Siguen intentando (24 h)", t!.persistent]].map(([k, v]) => (
               <div key={k as string} className="card p-3">
                 <p className="text-xs text-gray-400">{k}</p>
                 <p className="text-xl font-semibold tabular-nums text-gray-900 dark:text-white">{nfmt(v as number)}</p>
                 {k === "IPs recurrentes" && t!.events > 0 && <p className="text-xs text-gray-500">{Math.round((t!.recurrent_events / t!.events) * 100)}% de los eventos</p>}
+                {k === "Más recurrentes (top 10%)" && t!.top_recurrent > 0 && (
+                  <button type="button" className="text-xs text-accent text-left" onClick={() => setIpView("top")}>
+                    {t!.top_recurrent_min_hours}+ horas activas · {t!.events ? Math.round((t!.top_recurrent_events / t!.events) * 100) : 0}% de los eventos
+                  </button>
+                )}
               </div>
             ))}
           </div>
@@ -665,17 +672,19 @@ function FirewallTab() {
             <div className="flex items-center justify-between gap-2 flex-wrap">
               <h3 className="text-sm font-semibold text-gray-900 dark:text-white">IPs frenadas</h3>
               <div className="flex items-center gap-3">
-                <label className="text-sm text-gray-500 flex items-center gap-1.5">
-                  <input type="checkbox" checked={onlyRecurrent} onChange={(e) => setOnlyRecurrent(e.target.checked)} /> Solo recurrentes
-                </label>
+                <select className="field !py-1 !w-auto text-sm" value={ipView} onChange={(e) => setIpView(e.target.value as typeof ipView)}>
+                  <option value="all">Todas</option>
+                  <option value="recurrent">Recurrentes ({t!.recurrent})</option>
+                  <option value="top">Más recurrentes, top 10% ({t!.top_recurrent})</option>
+                </select>
                 <button type="button" className="text-sm text-accent" onClick={() => downloadCsv(`firewall-ips-${days}d.csv`,
-                  ["IP", "País", "ASN", "Eventos", "Frenados", "Días activa", "Horas activa", "Primera vez", "Última vez", "Recurrente", "Sigue intentando", "Acciones", "Reglas", "Hosts", "Integrador"],
+                  ["IP", "País", "ASN", "Eventos", "Frenados", "Días activa", "Horas activa", "Primera vez", "Última vez", "Recurrente", "Top 10% recurrentes", "Sigue intentando", "Acciones", "Reglas", "Hosts", "Integrador"],
                   ips.map((r) => [r.ip, r.country, r.asn_name, r.events, r.stopped, r.days_active, r.hours_active, r.first_seen, r.last_seen,
-                    r.recurrent ? "sí" : "no", r.persistent ? "sí" : "no", Object.keys(r.actions).map(label).join(", "), r.rules.join(", "), r.hosts.join(", "), r.integrator ?? ""]))}>CSV</button>
+                    r.recurrent ? "sí" : "no", r.top_recurrent ? "sí" : "no", r.persistent ? "sí" : "no", Object.keys(r.actions).map(label).join(", "), r.rules.join(", "), r.hosts.join(", "), r.integrator ?? ""]))}>CSV</button>
               </div>
             </div>
             <p className="text-xs text-gray-500 dark:text-gray-400">
-              Recurrente: aparece en 2 o más días, o en 3 o más horas distintas separadas por al menos 6 h. &quot;Sigue intentando&quot;: es recurrente y apareció en las últimas 24 h.
+              Recurrente: aparece en 2 o más días, o en 3 o más horas distintas separadas por al menos 6 h. &quot;Más recurrentes&quot;: el 10% de las recurrentes con más horas activas (después días y eventos). &quot;Sigue intentando&quot;: es recurrente y apareció en las últimas 24 h.
             </p>
             {data.block.expression && (
               <div className="rounded-xl border border-gray-200 dark:border-navy-700 p-3 space-y-1.5">
@@ -690,6 +699,12 @@ function FirewallTab() {
                   <div className="flex gap-1.5"><Copy text={data.block.expression} />{data.block.left_out > 0 && <Copy text={data.block.list} />}</div>
                 </div>
                 <pre className="text-xs font-mono bg-gray-50 dark:bg-navy-900 rounded-lg p-2 whitespace-pre-wrap break-all max-h-32 overflow-y-auto">{data.block.expression}</pre>
+                {data.block_top.expression && data.block_top.included < data.block.included && (
+                  <div className="flex items-center justify-between gap-3 pt-1 border-t border-gray-100 dark:border-navy-700">
+                    <p className="text-xs text-gray-500 dark:text-gray-400">Solo las {data.block_top.included} más recurrentes (top 10%), para empezar por las peores:</p>
+                    <Copy text={data.block_top.expression} />
+                  </div>
+                )}
               </div>
             )}
             <div className="card overflow-x-auto">
@@ -705,6 +720,7 @@ function FirewallTab() {
                       <td className="py-2 px-3 font-mono whitespace-nowrap">
                         {r.ip}
                         <span className="font-sans ml-1.5 space-x-1">
+                          {r.top_recurrent && <span className="text-[11px] rounded bg-purple-100 text-purple-700 dark:bg-purple-900/40 dark:text-purple-300 px-1">top 10%</span>}
                           {r.persistent ? <span className="text-[11px] rounded bg-red-100 text-red-700 dark:bg-red-900/40 dark:text-red-300 px-1">sigue intentando</span>
                             : r.recurrent && <span className="text-[11px] rounded bg-orange-100 text-orange-700 dark:bg-orange-900/40 dark:text-orange-300 px-1">recurrente</span>}
                         </span>

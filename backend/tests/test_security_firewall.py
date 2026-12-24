@@ -83,3 +83,21 @@ def test_summarize_recurrence_and_flags():
 def test_labels():
     assert fw.action_label("managed_challenge") == "Managed Challenge" and fw.action_label("weird") == "weird"
     assert fw.source_label("firewallManaged") == "WAF administrado"
+
+
+def test_top_recurrent_is_the_most_recurrent_tenth():
+    ip_hours, dims = [], []
+    for i in range(20):                                  # 20 recurrent IPs, IP i active in i + 2 hours
+        ip = f"8.8.8.{i}"
+        for k in range(i + 2):
+            ip_hours.append({"ip": ip, "hour": h(4 * k + 1), "events": 1, "stopped": 1})
+        dims.append({"ip": ip, "action": "block", "source": "edge", "rule": None, "country": "BR",
+                     "asn_name": "", "host": "a.com", "events": i + 2, "stopped": i + 2})
+    ip_hours.append({"ip": "6.6.6.6", "hour": h(1), "events": 500, "stopped": 500})     # loud but one burst
+    s = fw.summarize(ip_hours, dims, NOW, 7, {"8.8.8.18": "Acme"}, set())
+    top = {r["ip"] for r in s["ips"] if r["top_recurrent"]}
+    assert top == {"8.8.8.19", "8.8.8.18"} and s["totals"]["top_recurrent"] == 2
+    assert s["totals"]["top_recurrent_min_hours"] == 20
+    assert s["block_top"]["list"] == "8.8.8.19"           # integrators never in the rule
+    one = fw.summarize([r for r in ip_hours if r["ip"] == "8.8.8.1"], dims[1:2], NOW, 7, {}, set())
+    assert one["totals"]["top_recurrent"] == 1             # at least one when there are recurrent IPs
