@@ -69,9 +69,11 @@ def _lock(cid: int) -> threading.Lock:
         return _locks.setdefault(cid, threading.Lock())
 
 
-def _cf_error(d: dict) -> str:
+def _cf_error(d: dict, step: str = "") -> str:
     errs = d.get("errors") or []
-    msg = "; ".join(str(e.get("message")) for e in errs) or "error"
+    msg = "; ".join(f"{e.get('message')} (código {e.get('code')})" for e in errs) or json.dumps(d)[:200]
+    if step:
+        msg = f"{step}: {msg}"
     if any(e.get("code") in (10000, 9109) for e in errs) or "auth" in msg.lower() or "permission" in msg.lower():
         msg += f" — {PERMISSION_HINT}"
     return msg[:400]
@@ -86,7 +88,7 @@ def _entrypoint(token: str, zone_id: str) -> tuple[dict | None, str | None]:
     text = json.dumps(d.get("errors")).lower()
     if 10003 in codes or "not found" in text or "could not find" in text:
         return None, None
-    return None, _cf_error(d)
+    return None, _cf_error(d, "al leer las reglas de redirect")
 
 
 def _zones_of(creds: dict, hosts: list[str]) -> tuple[dict[str, dict], list[str]]:
@@ -109,18 +111,22 @@ def _apply_zone(token: str, zone_id: str, body: dict, client_id: int) -> str:
     if err:
         raise RuntimeError(err)
     if rs is None:
+        step = "al crear el entrypoint de redirects (PUT)"
         d = cf._request(token, "PUT", f"/zones/{zone_id}/rulesets/phases/{pn.PHASE}/entrypoint", {"rules": [body]})
     else:
         mine = [r for r in rs.get("rules") or [] if pn.is_ours(r, client_id)]
         for extra in mine[1:]:
             cf._request(token, "DELETE", f"/zones/{zone_id}/rulesets/{rs['id']}/rules/{extra['id']}")
         if mine:
+            step = "al actualizar la regla (PATCH)"
             d = cf._request(token, "PATCH", f"/zones/{zone_id}/rulesets/{rs['id']}/rules/{mine[0]['id']}",
                             {**body, "position": {"index": 1}})
         else:
+            step = "al agregar la regla (POST)"
             d = cf._request(token, "POST", f"/zones/{zone_id}/rulesets/{rs['id']}/rules", {**body, "position": {"index": 1}})
     if not d.get("success"):
-        raise RuntimeError(_cf_error(d))
+        print(f"[panic] zone {zone_id} {step}: {json.dumps(d)[:800]}", flush=True)
+        raise RuntimeError(_cf_error(d, step))
     rules = d["result"].get("rules") or []
     return next((r["id"] for r in rules if pn.is_ours(r, client_id)), "")
 
@@ -134,7 +140,7 @@ def _remove_zone(token: str, zone_id: str, client_id: int) -> int:
         if pn.is_ours(r, client_id):
             d = cf._request(token, "DELETE", f"/zones/{zone_id}/rulesets/{rs['id']}/rules/{r['id']}")
             if not d.get("success"):
-                raise RuntimeError(_cf_error(d))
+                raise RuntimeError(_cf_error(d, "al borrar la regla (DELETE)"))
             removed += 1
     return removed
 
