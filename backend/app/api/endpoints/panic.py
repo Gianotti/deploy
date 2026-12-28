@@ -246,7 +246,14 @@ def activate(client_id: int, payload: ActivateIn, db: Session = Depends(get_db),
                 errors.append(f"{z['zone']['name']}: {e}")
         now = sa.now_utc()
         if not applied:
-            raise HTTPException(502, "No se pudo activar en ninguna zona: " + " · ".join(errors))
+            # 400, not 5xx: Cloudflare replaces an origin's 502 with its own error page and the reason is lost
+            print(f"[panic] activate client {c.id} failed: {errors}", flush=True)
+            _set(db, LOG_KEY, pn.append_log(_get(db, LOG_KEY, []), {
+                "at": cf._iso(now), "client_id": c.id, "client": c.name, "action": "activate_failed", "by": _who(user),
+                "reason": payload.reason.strip()[:300], "hosts": hosts, "errors": errors}))
+            raise HTTPException(400, "No se pudo activar en ninguna zona: " + " · ".join(errors))
+        if errors:
+            print(f"[panic] activate client {c.id} partial: {errors}", flush=True)
         state = _get(db, STATE_KEY, {})
         state[str(c.id)] = {"active": True, "activated_at": cf._iso(now), "activated_by": _who(user),
                             "reason": payload.reason.strip()[:300], "message": message or None,
@@ -290,7 +297,8 @@ def deactivate(client_id: int, payload: DeactivateIn, db: Session = Depends(get_
             "reason": payload.reason.strip()[:300], "hosts": hosts, "errors": failed, "removed": removed}))
     _notify(db, pn.chat_text(False, c.name, hosts, _who(user), payload.reason.strip(), now, failed))
     if failed:
-        raise HTTPException(502, "No se pudo quitar el redirect en: " + " · ".join(failed))
+        print(f"[panic] deactivate client {c.id} failed: {failed}", flush=True)
+        raise HTTPException(400, "No se pudo quitar el redirect en: " + " · ".join(failed))
     return {"ok": True, "removed": removed}
 
 

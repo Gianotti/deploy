@@ -1265,7 +1265,7 @@ export interface PanicClient {
   zones: PanicZone[]; errors: string[]; target: string | null; blocker: string | null;
 }
 export interface PanicLogEntry {
-  at: string; client_id: number; client: string; action: "activate" | "deactivate"; by: string; reason: string;
+  at: string; client_id: number; client: string; action: "activate" | "activate_failed" | "deactivate"; by: string; reason: string;
   hosts: string[]; errors: string[]; removed?: number;
 }
 export interface PanicOverview {

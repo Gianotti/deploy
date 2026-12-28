@@ -31,7 +31,8 @@ def host_variants(hosts: list[str]) -> list[str]:
 
 def expression(hosts: list[str]) -> str:
     names = " ".join(f'"{h}"' for h in host_variants(hosts))
-    return f'(http.host in {{{names}}}) and not starts_with(http.request.uri.path, "/.well-known/")'
+    # `contains`, not starts_with(): it is accepted in redirect rules on every plan
+    return f'(http.host in {{{names}}}) and not http.request.uri.path contains "/.well-known/"'
 
 
 def rule_prefix(client_id: int) -> str:

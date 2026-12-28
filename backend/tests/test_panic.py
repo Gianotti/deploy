@@ -6,7 +6,7 @@ from app.services import panic as pn
 def test_expression_covers_www_and_keeps_well_known():
     e = pn.expression(["tienda.com", "api-x.avenida.com"])
     assert '"tienda.com" "www.tienda.com" "api-x.avenida.com" "www.api-x.avenida.com"' in e
-    assert 'not starts_with(http.request.uri.path, "/.well-known/")' in e
+    assert 'not http.request.uri.path contains "/.well-known/"' in e
 
 
 def test_rule_body_and_ownership():

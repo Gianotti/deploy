@@ -247,8 +247,8 @@ export default function PanicTab() {
                   <tr key={i} className="border-t border-gray-100 dark:border-navy-700 align-top">
                     <td className="py-2 px-3 text-xs whitespace-nowrap">{when(l.at)}</td>
                     <td className="px-3">{l.client}</td>
-                    <td className={`px-3 text-xs font-medium ${l.action === "activate" ? "text-red-600 dark:text-red-400" : "text-green-600 dark:text-green-400"}`}>
-                      {l.action === "activate" ? "Activó" : "Volvió atrás"}
+                    <td className={`px-3 text-xs font-medium ${l.action === "deactivate" ? "text-green-600 dark:text-green-400" : l.action === "activate" ? "text-red-600 dark:text-red-400" : "text-orange-600 dark:text-orange-400"}`}>
+                      {l.action === "activate" ? "Activó" : l.action === "deactivate" ? "Volvió atrás" : "Intentó activar (falló)"}
                       {l.errors.length > 0 && <p className="font-normal text-red-500">{l.errors.join(" · ")}</p>}
                     </td>
                     <td className="px-3 text-xs">{l.by}</td>
