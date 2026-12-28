@@ -1,13 +1,11 @@
-"""Panic button (/security → Antipánico) and the public maintenance page data.
+"""Panic button (/security → Antipánico), admin only.
 
-`/panic/*` (admin only) creates/removes one Cloudflare Single Redirect per zone of the client's
-monitored hosts (store + API hosts), sending everything to `<base_url>/mantenimiento/<slug>`.
-Needs the token permission Zone → Single Redirect → Edit. State in IntegrationConfig `panic_state`
-({client_id: {...}}), audit trail in `panic_log`, settings in `panic_config` (base_url, message).
-Every activation/deactivation is announced on the security alerts webhook (security_config).
-
-`/maintenance/{slug}` (+ `/logo`) is the ONLY data endpoint without login: the maintenance page is
-shown to shoppers. It returns just the client's name, the message and the logo — nothing else.
+Creates/removes one Cloudflare Single Redirect per zone of the client's monitored hosts (store + API
+hosts), sending everything to the static maintenance page hosted on Cloudflare Pages (repo folder
+`cloudflare/maintenance/`), so the page never depends on this app. Needs the token permission
+Zone → Single Redirect → Edit. State in IntegrationConfig `panic_state` ({client_id: {...}}), audit
+trail in `panic_log`, settings in `panic_config` (page_url, message). Every activation/deactivation
+is announced on the security alerts webhook (security_config).
 """
 from __future__ import annotations
 
@@ -15,7 +13,7 @@ import json
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
-from fastapi import APIRouter, Depends, HTTPException, Response
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
@@ -32,7 +30,6 @@ from app.services import security_anomalies as sa
 from app.services.google_chat import send_to_webhook
 
 router = APIRouter(prefix="/panic", tags=["panic"], dependencies=[Depends(require_admin)])
-public_router = APIRouter(prefix="/maintenance", tags=["maintenance"])
 
 STATE_KEY, LOG_KEY, CONFIG_KEY = "panic_state", "panic_log", "panic_config"
 PERMISSION_HINT = "el token de Cloudflare necesita el permiso Zone → Single Redirect → Edit"
@@ -61,8 +58,9 @@ def _set(db: Session, key: str, value) -> None:
 def _config(db: Session) -> dict:
     cfg = _get(db, CONFIG_KEY, {})
     sec = _get(db, "security_config", {})
-    return {"base_url": (cfg.get("base_url") or sec.get("base_url") or "").strip().rstrip("/"),
-            "message": cfg.get("message") or pn.DEFAULT_MESSAGE,
+    return {"page_url": (cfg.get("page_url") or "").strip(),
+            "message": cfg.get("message") or "",
+            "app_url": (sec.get("base_url") or "").strip().rstrip("/"),
             "webhook": bool(sec.get("webhook_url"))}
 
 
@@ -181,12 +179,12 @@ def overview(live: bool = True, db: Session = Depends(get_db)):
     for c in clients:
         hosts = monitored_hosts(c)
         st = state.get(str(c.id)) or {}
-        slug = pn.slugify(c.name, c.id)
-        row = {"id": c.id, "name": c.name, "slug": slug, "hosts": hosts, "active": bool(st.get("active")),
+        row = {"id": c.id, "name": c.name, "hosts": hosts, "active": bool(st.get("active")),
                "activated_at": st.get("activated_at"), "activated_by": st.get("activated_by"), "reason": st.get("reason"),
                "message": st.get("message"), "zones": [], "errors": list(st.get("errors") or []),
-               "target": pn.target_url(cfg["base_url"], slug) if cfg["base_url"] else None,
-               "blocker": pn.check_target(cfg["base_url"], hosts) if hosts else "El cliente no tiene site_host ni Hosts de API"}
+               # while active, the URL it was applied with (it may carry that activation's own message)
+               "target": st.get("target") or (pn.target_url(cfg["page_url"], c.name, cfg["message"]) if cfg["page_url"] else None),
+               "blocker": pn.check_target(cfg["page_url"], hosts) if hosts else "El cliente no tiene site_host ni Hosts de API"}
         rows.append(row)
     if live and creds:
         try:
@@ -231,11 +229,12 @@ def activate(client_id: int, payload: ActivateIn, db: Session = Depends(get_db),
     if not hosts:
         raise HTTPException(400, "El cliente no tiene site_host ni Hosts de API configurados")
     cfg = _config(db)
-    blocker = pn.check_target(cfg["base_url"], hosts)
+    blocker = pn.check_target(cfg["page_url"], hosts)
     if blocker:
         raise HTTPException(400, blocker)
     creds = _creds(db)
-    target = pn.target_url(cfg["base_url"], pn.slugify(c.name, c.id))
+    message = pn.clean_message(payload.message) or cfg["message"]
+    target = pn.target_url(cfg["page_url"], c.name, message)
     with _lock(client_id):
         zmap, errors = _zones_of(creds, hosts)
         applied = []
@@ -250,14 +249,14 @@ def activate(client_id: int, payload: ActivateIn, db: Session = Depends(get_db),
             raise HTTPException(502, "No se pudo activar en ninguna zona: " + " · ".join(errors))
         state = _get(db, STATE_KEY, {})
         state[str(c.id)] = {"active": True, "activated_at": cf._iso(now), "activated_by": _who(user),
-                            "reason": payload.reason.strip()[:300], "message": pn.clean_message(payload.message) or None,
-                            "zones": applied, "errors": errors}
+                            "reason": payload.reason.strip()[:300], "message": message or None,
+                            "target": target, "zones": applied, "errors": errors}
         _set(db, STATE_KEY, state)
         cut = [h for z in applied for h in z["hosts"]]
         _set(db, LOG_KEY, pn.append_log(_get(db, LOG_KEY, []), {
             "at": cf._iso(now), "client_id": c.id, "client": c.name, "action": "activate", "by": _who(user),
             "reason": payload.reason.strip()[:300], "hosts": cut, "errors": errors}))
-    link = f"Para volver atrás: {cfg['base_url']}/security" if cfg["base_url"] else ""
+    link = f"Para volver atrás: {cfg['app_url']}/security" if cfg["app_url"] else ""
     _notify(db, pn.chat_text(True, c.name, cut, _who(user), payload.reason.strip(), now, errors, link))
     return {"ok": True, "zones": applied, "errors": errors, "target": target}
 
@@ -296,43 +295,14 @@ def deactivate(client_id: int, payload: DeactivateIn, db: Session = Depends(get_
 
 
 class ConfigIn(BaseModel):
-    base_url: str = ""
+    page_url: str = ""
     message: str = ""
 
 
 @router.post("/config")
 def save_config(payload: ConfigIn, db: Session = Depends(get_db)):
-    base = payload.base_url.strip().rstrip("/")
-    if base and not base.startswith("https://"):
-        raise HTTPException(422, "La URL pública tiene que empezar con https://")
-    _set(db, CONFIG_KEY, {"base_url": base, "message": pn.clean_message(payload.message)})
+    page = payload.page_url.strip()
+    if page and not page.startswith("https://"):
+        raise HTTPException(422, "La URL de la placa tiene que empezar con https://")
+    _set(db, CONFIG_KEY, {"page_url": page, "message": pn.clean_message(payload.message)})
     return _config(db)
-
-
-# ── Public maintenance page ───────────────────────────────────────────────────
-
-def _by_slug(db: Session, slug: str) -> Client:
-    for c in db.query(Client).all():
-        if pn.slugify(c.name, c.id) == slug:
-            return c
-    raise HTTPException(404, "No encontrado")
-
-
-@public_router.get("/{slug}")
-def maintenance(slug: str, response: Response, db: Session = Depends(get_db)):
-    c = _by_slug(db, slug)
-    st = _get(db, STATE_KEY, {}).get(str(c.id)) or {}
-    response.headers["Cache-Control"] = "public, max-age=30"
-    return {"name": c.name, "message": st.get("message") or _config(db)["message"], "has_logo": bool(c.logo_data)}
-
-
-@public_router.get("/{slug}/logo")
-def maintenance_logo(slug: str, db: Session = Depends(get_db)):
-    c = _by_slug(db, slug)
-    if not c.logo_data:
-        raise HTTPException(404, "Sin logo")
-    f = (c.logo_filename or "").lower()
-    mt = next((m for ext, m in ((".png", "image/png"), (".webp", "image/webp"), (".gif", "image/gif"),
-                                (".svg", "image/svg+xml")) if f.endswith(ext)), "image/jpeg")
-    return Response(c.logo_data, media_type=mt, headers={"Cache-Control": "public, max-age=300", "X-Content-Type-Options": "nosniff",
-                                                     "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; sandbox"})

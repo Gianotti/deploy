@@ -7,6 +7,8 @@ import {
   type PanicClient, type PanicOverview,
 } from "@/lib/api";
 
+const PAGE_DEFAULT = "Estamos haciendo tareas de mantenimiento. Volvé a intentar en unos minutos.";
+
 const when = (iso: string) => new Date(iso).toLocaleString("es-AR", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
 
 const ZONE_STATE: Record<string, { label: string; cls: string }> = {
@@ -125,12 +127,12 @@ export default function PanicTab() {
   const [err, setErr] = useState("");
   const [ok, setOk] = useState("");
   const [dialog, setDialog] = useState<{ client: PanicClient; mode: "on" | "off" } | null>(null);
-  const [cfg, setCfg] = useState({ base_url: "", message: "" });
+  const [cfg, setCfg] = useState({ page_url: "", message: "" });
   const [saving, setSaving] = useState(false);
   const [q, setQ] = useState("");
 
   const load = useCallback(() => {
-    getPanic().then((d) => { setData(d); setCfg({ base_url: d.config.base_url, message: d.config.message }); setErr(""); })
+    getPanic().then((d) => { setData(d); setCfg({ page_url: d.config.page_url, message: d.config.message }); setErr(""); })
       .catch((e) => setErr(extractError(e)));
   }, []);
   useEffect(() => { load(); }, [load]);
@@ -214,14 +216,17 @@ export default function PanicTab() {
       <div className="card p-4 space-y-3">
         <h3 className="text-sm font-semibold text-gray-900 dark:text-white">Configuración</h3>
         <label className="block">
-          <span className="field-label">URL pública de esta app (ahí vive la placa: /mantenimiento/&lt;cliente&gt;)</span>
-          <input className="field font-mono" value={cfg.base_url} onChange={(e) => setCfg({ ...cfg, base_url: e.target.value })} placeholder="https://deploy.ejemplo.com" />
+          <span className="field-label">URL de la placa de mantenimiento (página estática en Cloudflare Pages)</span>
+          <input className="field font-mono" value={cfg.page_url} onChange={(e) => setCfg({ ...cfg, page_url: e.target.value })} placeholder="https://mantenimiento.ejemplo.com" />
         </label>
         <label className="block">
-          <span className="field-label">Mensaje por defecto de la placa</span>
-          <textarea className="field" rows={2} value={cfg.message} onChange={(e) => setCfg({ ...cfg, message: e.target.value })} />
+          <span className="field-label">Mensaje por defecto de la placa (vacío = el texto propio de la página)</span>
+          <textarea className="field" rows={2} value={cfg.message} onChange={(e) => setCfg({ ...cfg, message: e.target.value })} placeholder={PAGE_DEFAULT} />
         </label>
         <p className="text-xs text-gray-500 dark:text-gray-400">
+          La página está en el repo, en <span className="font-mono">cloudflare/maintenance/</span>: subila una vez a Cloudflare Pages
+          (Workers &amp; Pages → Create → Pages → Upload assets) y, si querés, asignale un dominio propio. El redirect le agrega el nombre
+          de la tienda (<span className="font-mono">?c=</span>) y el mensaje (<span className="font-mono">?m=</span>), así no depende de esta app.
           El token de Cloudflare necesita el permiso <b>Zone → Single Redirect → Edit</b> en las zonas de los clientes. El plan Free
           permite 10 reglas de redirect por zona. Los hosts tienen que estar proxied (nube naranja) para que el redirect funcione.
         </p>
@@ -257,7 +262,7 @@ export default function PanicTab() {
       )}
 
       {dialog && (
-        <Dialog client={dialog.client} mode={dialog.mode} defaultMessage={data.config.message}
+        <Dialog client={dialog.client} mode={dialog.mode} defaultMessage={data.config.message || PAGE_DEFAULT}
                 onClose={() => setDialog(null)} onDone={(msg) => { setDialog(null); setOk(msg); load(); }} />
       )}
     </div>

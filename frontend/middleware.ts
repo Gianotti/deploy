@@ -13,7 +13,6 @@ export function middleware(req: NextRequest) {
 }
 
 export const config = {
-  // Everything but the login page, the public maintenance page (panic button), the API proxy
-  // (it answers 401 itself) and static assets.
-  matcher: ["/((?!login|mantenimiento/|api/|_next/|icon\\.svg|favicon\\.ico|robots\\.txt).*)"],
+  // Everything but the login page, the API proxy (it answers 401 itself) and static assets.
+  matcher: ["/((?!login|api/|_next/|icon\\.svg|favicon\\.ico|robots\\.txt).*)"],
 };

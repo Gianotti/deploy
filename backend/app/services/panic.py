@@ -10,23 +10,14 @@ works even if the stored state is lost, and no other rule of the zone is ever to
 from __future__ import annotations
 
 import re
-import unicodedata
 from datetime import datetime
+from urllib.parse import urlencode
 
 PHASE = "http_request_dynamic_redirect"
 DESC_PREFIX = "[Deploy WM] Antipánico #"
 STATUS_CODE = 302               # temporary: browsers and search engines don't keep it after undo
-DEFAULT_MESSAGE = "Estamos haciendo tareas de mantenimiento. Volvé a intentar en unos minutos."
 LOG_KEEP = 300
 MAX_MESSAGE = 500
-
-
-def slugify(name: str, client_id: int) -> str:
-    """Same as the frontend's clientSlug(): accent-stripped kebab-case name, else the id."""
-    s = unicodedata.normalize("NFD", name or "")
-    s = "".join(ch for ch in s if not unicodedata.combining(ch)).lower()
-    s = re.sub(r"[^a-z0-9]+", "-", s).strip("-")
-    return s or str(client_id)
 
 
 def host_variants(hosts: list[str]) -> list[str]:
@@ -73,18 +64,22 @@ def rule_state(rule: dict | None, body: dict) -> str:
     return "active" if same else "outdated"
 
 
-def target_url(base_url: str, slug: str) -> str:
-    return f"{base_url.rstrip('/')}/mantenimiento/{slug}"
+def target_url(page_url: str, name: str, message: str = "") -> str:
+    """The static maintenance page (Cloudflare Pages) with the store name (`c`) and, when given, the
+    message (`m`) in the query string: the page reads them client-side, so it needs no backend."""
+    q = {"c": name, **({"m": message} if message else {})}
+    base = page_url.strip()
+    return f"{base}{'&' if '?' in base else '?'}{urlencode(q)}"
 
 
-def check_target(base_url: str, hosts: list[str]) -> str | None:
-    """Error text, or None when the maintenance page can host this client's redirect."""
-    b = (base_url or "").strip()
+def check_target(page_url: str, hosts: list[str]) -> str | None:
+    """Error text, or None when the maintenance page can take this client's redirect."""
+    b = (page_url or "").strip()
     if not b:
-        return "Configurá la URL pública de esta app (la placa de mantenimiento vive ahí)"
+        return "Configurá la URL de la placa de mantenimiento (la página estática en Cloudflare Pages)"
     m = re.match(r"^https://([^/:?#]+)", b)
     if not m:
-        return "La URL pública tiene que empezar con https://"
+        return "La URL de la placa tiene que empezar con https://"
     host = m.group(1).lower()
     if host in host_variants(hosts):
         return f"La placa está en {host}, que es uno de los hosts que se cortan: el redirect quedaría en un bucle"

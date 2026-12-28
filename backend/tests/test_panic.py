@@ -3,11 +3,6 @@ from datetime import datetime, timezone
 from app.services import panic as pn
 
 
-def test_slug_matches_frontend():
-    assert pn.slugify("Tienda Macro Ñandú", 3) == "tienda-macro-nandu"
-    assert pn.slugify("¡¡!!", 7) == "7"
-
-
 def test_expression_covers_www_and_keeps_well_known():
     e = pn.expression(["tienda.com", "api-x.avenida.com"])
     assert '"tienda.com" "www.tienda.com" "api-x.avenida.com" "www.api-x.avenida.com"' in e
@@ -27,10 +22,11 @@ def test_rule_body_and_ownership():
 
 def test_check_target():
     assert pn.check_target("", ["a.com"])
-    assert pn.check_target("http://deploy.x.com", ["a.com"])
+    assert pn.check_target("http://placa.pages.dev", ["a.com"])
     assert "bucle" in pn.check_target("https://www.a.com", ["a.com"])
-    assert pn.check_target("https://deploy.a.com/", ["a.com"]) is None      # a subdomain isn't cut
-    assert pn.target_url("https://deploy.x.com/", "macro") == "https://deploy.x.com/mantenimiento/macro"
+    assert pn.check_target("https://mantenimiento.a.com/", ["a.com"]) is None   # a subdomain isn't cut
+    assert pn.target_url("https://placa.pages.dev/", "Tienda Macro") == "https://placa.pages.dev/?c=Tienda+Macro"
+    assert pn.target_url("https://p.dev/?x=1", "A&B", "Volvemos 18 h") == "https://p.dev/?x=1&c=A%26B&m=Volvemos+18+h"
 
 
 def test_confirm():

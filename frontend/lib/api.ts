@@ -1260,7 +1260,7 @@ export async function deleteApiKey(id: number): Promise<void> {
 // ── Antipánico ────────────────────────────────────────────────────────────────
 export interface PanicZone { zone: string; hosts: string[]; error: string | null; state: "active" | "outdated" | "disabled" | "missing" | null }
 export interface PanicClient {
-  id: number; name: string; slug: string; hosts: string[]; active: boolean; live?: boolean;
+  id: number; name: string; hosts: string[]; active: boolean; live?: boolean;
   activated_at: string | null; activated_by: string | null; reason: string | null; message: string | null;
   zones: PanicZone[]; errors: string[]; target: string | null; blocker: string | null;
 }
@@ -1269,7 +1269,7 @@ export interface PanicLogEntry {
   hosts: string[]; errors: string[]; removed?: number;
 }
 export interface PanicOverview {
-  config: { base_url: string; message: string; webhook: boolean; live_error?: string };
+  config: { page_url: string; message: string; app_url: string; webhook: boolean; live_error?: string };
   configured: boolean; clients: PanicClient[]; log: PanicLogEntry[]; active: number;
 }
 export async function getPanic(live = true): Promise<PanicOverview> {
@@ -1281,6 +1281,6 @@ export async function activatePanic(clientId: number, body: { confirm: string; r
 export async function deactivatePanic(clientId: number, reason: string) {
   return (await api.post<{ ok: boolean; removed: number }>(`/panic/${clientId}/deactivate`, { reason })).data;
 }
-export async function savePanicConfig(body: { base_url: string; message: string }) {
+export async function savePanicConfig(body: { page_url: string; message: string }) {
   return (await api.post("/panic/config", body)).data;
 }
