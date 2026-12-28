@@ -1,4 +1,5 @@
 "use client";
+import PanicTab, { PanicBanner } from "@/components/security/Panic";
 
 /**
  * /security (admin only): anomalies on the watched endpoints (checked every 10 min by the backend),
@@ -20,13 +21,14 @@ import {
   type SecurityKind, type SecurityOffender, type SecurityReportPreview, type SecurityOverview, type SecurityScan, type Severity, type ZonePosture,
 } from "@/lib/api";
 
-type Tab = "anomalies" | "incidents" | "offenders" | "firewall" | "geo" | "posture" | "exposure" | "investigate" | "config";
+type Tab = "panic" | "anomalies" | "incidents" | "offenders" | "firewall" | "geo" | "posture" | "exposure" | "investigate" | "config";
 const TABS: { id: Tab; label: string }[] = [
   { id: "anomalies", label: "Anomalías" }, { id: "incidents", label: "Incidentes" }, { id: "offenders", label: "IPs reincidentes" },
   { id: "firewall", label: "Firewall / WAF" },
   { id: "geo", label: "Países bloqueados" },
   { id: "posture", label: "Postura" }, { id: "exposure", label: "Exposición" },
   { id: "investigate", label: "Investigar" }, { id: "config", label: "Configuración" },
+  { id: "panic", label: "🚨 Antipánico" },
 ];
 const KIND_LABEL: Record<SecurityKind, string> = { login: "Login", payments: "Pagos", api: "API", public: "Público" };
 const KIND_HINT: Record<SecurityKind, string> = {
@@ -1609,7 +1611,9 @@ export default function SecurityPage() {
             </button>
           ))}
         </div>
+        {tab !== "panic" && <PanicBanner onOpen={() => setTab("panic")} />}
         {err && <Notice tone="error">{err}</Notice>}
+        {tab === "panic" && <PanicTab />}
         {tab === "anomalies" && (data ? <AnomaliesTab data={data} onCheck={check} /> : !err && <p className="text-sm text-gray-400">Cargando…</p>)}
         {tab === "incidents" && <IncidentsTab onChange={() => { load(); loadOffenders(); }} />}
         {tab === "offenders" && <OffendersTab rows={offenders} onReload={loadOffenders} />}

@@ -1256,3 +1256,31 @@ export async function revokeApiKey(id: number): Promise<ApiKeyItem> {
 export async function deleteApiKey(id: number): Promise<void> {
   await api.delete(`/api-keys/${id}`);
 }
+
+// ── Antipánico ────────────────────────────────────────────────────────────────
+export interface PanicZone { zone: string; hosts: string[]; error: string | null; state: "active" | "outdated" | "disabled" | "missing" | null }
+export interface PanicClient {
+  id: number; name: string; slug: string; hosts: string[]; active: boolean; live?: boolean;
+  activated_at: string | null; activated_by: string | null; reason: string | null; message: string | null;
+  zones: PanicZone[]; errors: string[]; target: string | null; blocker: string | null;
+}
+export interface PanicLogEntry {
+  at: string; client_id: number; client: string; action: "activate" | "deactivate"; by: string; reason: string;
+  hosts: string[]; errors: string[]; removed?: number;
+}
+export interface PanicOverview {
+  config: { base_url: string; message: string; webhook: boolean; live_error?: string };
+  configured: boolean; clients: PanicClient[]; log: PanicLogEntry[]; active: number;
+}
+export async function getPanic(live = true): Promise<PanicOverview> {
+  return (await api.get<PanicOverview>("/panic", { params: { live } })).data;
+}
+export async function activatePanic(clientId: number, body: { confirm: string; reason: string; message: string }) {
+  return (await api.post<{ ok: boolean; errors: string[]; target: string }>(`/panic/${clientId}/activate`, body)).data;
+}
+export async function deactivatePanic(clientId: number, reason: string) {
+  return (await api.post<{ ok: boolean; removed: number }>(`/panic/${clientId}/deactivate`, { reason })).data;
+}
+export async function savePanicConfig(body: { base_url: string; message: string }) {
+  return (await api.post("/panic/config", body)).data;
+}
