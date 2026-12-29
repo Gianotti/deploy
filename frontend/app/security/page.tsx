@@ -6,13 +6,13 @@ import PanicTab, { PanicBanner } from "@/components/security/Panic";
  * incidents, Cloudflare posture per zone, the live endpoint investigator and the config.
  * Payloads include end users' IPs: never reuse these components on /landing or /public.
  */
-import { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
+import { Fragment, createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
 import AuthGuard from "@/components/AuthGuard";
 import EndpointSecurity from "@/components/admin/EndpointSecurity";
 import { Sparkline } from "@/components/landing/parts";
 import {
   addSecurityAllow, addWatchedEndpoint, getBlockedCountries, type BlockedCountries,
-  getFirewallEvents, getFirewallStats, syncFirewall, type FirewallEvent, type FirewallFilters, type FirewallStats, applyPostureRule, deleteSecurityAllow, deleteWatchedEndpoint, extractError,
+  getFirewallEvents, getFirewallStats, syncFirewall, getSecurityIps, syncSecurityIps, type IpHourRow, type IpRollup, type IpVerdict, type IpsResponse, type FirewallEvent, type FirewallFilters, type FirewallStats, applyPostureRule, deleteSecurityAllow, deleteWatchedEndpoint, extractError,
   getSecurityAllow, getSecurityConfig, getSecurityExposure, runExposureCheck, getSecurityDigestPreview, getSecurityIncidents, getSecurityOffenders, getSecurityOverview,
   getSecurityPosture, getSecurityReportPreview, runSecurityCheck, testSecurityReport, saveSecurityConfig, testSecurityDigest, testSecurityNotify, updateSecurityIncident,
   updateSecurityWatched,
@@ -21,9 +21,10 @@ import {
   type SecurityKind, type SecurityOffender, type SecurityReportPreview, type SecurityOverview, type SecurityScan, type Severity, type ZonePosture,
 } from "@/lib/api";
 
-type Tab = "panic" | "anomalies" | "incidents" | "offenders" | "firewall" | "geo" | "posture" | "exposure" | "investigate" | "config";
+type Tab = "panic" | "anomalies" | "incidents" | "offenders" | "ips" | "firewall" | "geo" | "posture" | "exposure" | "investigate" | "config";
 const TABS: { id: Tab; label: string }[] = [
   { id: "anomalies", label: "Anomalías" }, { id: "incidents", label: "Incidentes" }, { id: "offenders", label: "IPs reincidentes" },
+  { id: "ips", label: "IPs" },
   { id: "firewall", label: "Firewall / WAF" },
   { id: "geo", label: "Países bloqueados" },
   { id: "posture", label: "Postura" }, { id: "exposure", label: "Exposición" },
@@ -809,6 +810,215 @@ function FirewallTab() {
           </div>
         </>
       )}
+    </div>
+  );
+}
+
+const VERDICT_LABEL: Record<IpVerdict, string> = { ataque: "Ataque", sospechoso: "Sospechoso", normal: "Normal", conocido: "Conocido" };
+const VERDICT_STYLE: Record<IpVerdict, string> = {
+  ataque: "bg-red-600 text-white border-red-600",
+  sospechoso: "bg-orange-50 text-orange-700 border-orange-200 dark:bg-orange-900/30 dark:text-orange-300 dark:border-orange-800",
+  normal: "bg-gray-50 text-gray-500 border-gray-200 dark:bg-navy-700/50 dark:text-gray-400 dark:border-navy-700",
+  conocido: "bg-green-50 text-green-700 border-green-200 dark:bg-green-900/30 dark:text-green-400 dark:border-green-800",
+};
+const ATTACK_LABEL: Record<string, string> = {
+  scan: "Escaneo de vulnerabilidades", exploit: "Exploit conocido", credentials: "Fuerza bruta / credential stuffing",
+  carding: "Prueba de tarjetas", errors: "Sondeo (muchos errores)", enumeration: "Enumeración de IDs", burst: "Ráfaga / DoS",
+  scraping: "Scraping / bot", bot: "Bot / script", anonymizer: "Tor / anonimizador",
+};
+const IP_HOURS: [number, string][] = [[1, "1 h"], [6, "6 h"], [24, "24 h"], [72, "3 días"], [168, "7 días"]];
+
+function VerdictBadge({ v, score }: { v: IpVerdict; score?: number }) {
+  return <span title={score != null ? `Puntaje ${score}` : undefined}
+               className={`text-[11px] font-medium rounded-full border px-2 py-px whitespace-nowrap ${VERDICT_STYLE[v]}`}>
+    {VERDICT_LABEL[v]}{score ? ` · ${score}` : ""}
+  </span>;
+}
+
+function IpDetail({ r }: { r: IpRollup | IpHourRow }) {
+  const hr = "hour" in r ? r : null;
+  return (
+    <div className="grid gap-3 md:grid-cols-2 text-xs">
+      <div>
+        <p className="font-medium text-gray-500 dark:text-gray-400 mb-1">Por qué (puntaje {r.score})</p>
+        <ul className="space-y-0.5">
+          {r.signals.map((s, i) => (
+            <li key={i} className="flex gap-2">
+              <span className={`tabular-nums w-7 shrink-0 text-right ${s.points > 0 ? "text-red-500" : s.points < 0 ? "text-green-600" : "text-gray-400"}`}>
+                {s.points > 0 ? `+${s.points}` : s.points || "·"}
+              </span>
+              <span className="text-gray-600 dark:text-gray-300 break-words">{s.label}</span>
+            </li>
+          ))}
+          {!r.signals.length && <li className="text-gray-400">Sin señales: tráfico normal.</li>}
+        </ul>
+      </div>
+      <div className="space-y-1 text-gray-600 dark:text-gray-300 min-w-0">
+        <p><span className="text-gray-400">User-Agent:</span> <span className="font-mono break-all">{r.ua || "(vacío)"}</span></p>
+        {hr ? (
+          <>
+            <p><span className="text-gray-400">Errores:</span> {n(hr.e4xx)} 4xx · {n(hr.e5xx)} 5xx · pico {hr.peak_rpm} req/min</p>
+            {hr.paths.length > 0 && <p><span className="text-gray-400">Rutas:</span> <span className="font-mono break-all">{hr.paths.join(" · ")}</span></p>}
+          </>
+        ) : (
+          <p><span className="text-gray-400">Visto:</span> {when((r as IpRollup).first_seen)} → {when((r as IpRollup).last_seen)}, {(r as IpRollup).hours} hora(s)</p>
+        )}
+        {r.mitigated > 0 && <p><span className="text-gray-400">Cloudflare frenó:</span> {n(r.mitigated)} de {n(r.requests)}</p>}
+      </div>
+    </div>
+  );
+}
+
+function IpsTab() {
+  const [hours, setHours] = useState(24);
+  const [host, setHost] = useState("");
+  const [verdicts, setVerdicts] = useState<IpVerdict[]>(["ataque", "sospechoso"]);
+  const [view, setView] = useState<"ip" | "hour">("ip");
+  const [q, setQ] = useState("");
+  const [query, setQuery] = useState("");
+  const [data, setData] = useState<IpsResponse | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [open, setOpen] = useState<string | null>(null);
+  const [syncing, setSyncing] = useState(false);
+
+  const load = useCallback(() => {
+    setErr(null);
+    setBusy(true);
+    getSecurityIps({ hours, host, verdict: verdicts.join(","), q: query, view })
+      .then(setData).catch((e) => setErr(extractError(e))).finally(() => setBusy(false));
+  }, [hours, host, verdicts, query, view]);
+  useEffect(() => { load(); }, [load]);
+  useEffect(() => { const t = setTimeout(() => setQuery(q.trim()), 400); return () => clearTimeout(t); }, [q]);
+
+  const toggle = (v: IpVerdict) => setVerdicts((xs) => xs.includes(v) ? xs.filter((x) => x !== v) : [...xs, v]);
+  const sync = async () => {
+    setSyncing(true);
+    try { await syncSecurityIps(); setTimeout(() => { load(); setSyncing(false); }, 10000); }
+    catch (e) { setErr(extractError(e)); setSyncing(false); }
+  };
+  const showIp = (ip: string) => { setQ(ip); setView("hour"); setVerdicts([]); };
+
+  const rows: (IpRollup | IpHourRow)[] = (view === "ip" ? data?.ips : data?.rows) ?? [];
+  const key = (r: IpRollup | IpHourRow) => "hour" in r ? `${r.ip}|${r.host}|${r.hour}` : r.ip;
+  const csv = () => downloadCsv(`ips-${hours}h.csv`,
+    ["IP", "País", view === "ip" ? "Última hora" : "Hora", "Requests", "Host", "Veredicto", "Puntaje", "Severidad", "Tipo de ataque", "Frenado por Cloudflare", "User-Agent", "Señales"],
+    rows.map((r) => [r.ip, r.country, "hour" in r ? r.hour : r.last_seen, r.requests, "host" in r ? r.host : r.hosts.join(" "),
+      VERDICT_LABEL[r.verdict], r.score, r.severity ? SEV_LABEL[r.severity] : "", r.types.map((t) => ATTACK_LABEL[t] ?? t).join(", "),
+      r.mitigated, r.ua, r.signals.map((s) => `${s.points > 0 ? "+" : ""}${s.points} ${s.label}`).join(" | ")]));
+  const hostStates = Object.entries(data?.state.hosts ?? {});
+
+  return (
+    <div className="space-y-4">
+      <div className="flex items-start justify-between gap-3 flex-wrap">
+        <p className="text-sm text-gray-500 dark:text-gray-400 max-w-2xl">
+          Todas las IPs que pasan por los hosts vigilados, hora por hora, con un veredicto propio: cada señal (rutas de escáner, errores en el
+          login, ráfagas, enumeración de IDs, scripts, Tor) suma puntos y se explica. Los integradores, la lista de permitidas y nuestros
+          chequeos nunca cuentan como ataque. Las IPs atacantes nuevas de severidad alta que Cloudflare no frena se avisan por Google Chat.
+        </p>
+        <div className="flex items-center gap-2 flex-wrap">
+          {IP_HOURS.map(([h, l]) => (
+            <button key={h} type="button" onClick={() => setHours(h)}
+                    className={`px-3 py-1.5 rounded-lg text-sm ${hours === h ? "bg-accent text-white" : "bg-gray-100 dark:bg-navy-800 text-gray-600 dark:text-gray-300"}`}>{l}</button>
+          ))}
+          {data && data.hosts.length > 1 && (
+            <select className="field !py-1.5 !w-auto text-sm" value={host} onChange={(e) => setHost(e.target.value)}>
+              <option value="">Todos los hosts</option>
+              {data.hosts.map((h) => <option key={h} value={h}>{h}</option>)}
+            </select>
+          )}
+          <button type="button" className="btn-secondary !py-1.5 text-sm" onClick={sync} disabled={syncing || data?.state.running}>
+            {syncing || data?.state.running ? "Actualizando…" : "Actualizar ahora"}
+          </button>
+        </div>
+      </div>
+      {err && <Notice tone="error">{err}</Notice>}
+      {data && (
+        <div className="text-xs text-gray-400 space-y-0.5">
+          {hostStates.map(([h, s]) => (
+            <p key={h}>{h}{s.synced_at && `: actualizado ${when(s.synced_at)}`}{s.ips != null && ` · ${s.ips} IPs guardadas en las últimas 2 h`}
+              {s.mode == null && s.synced_at && !s.error && " · el plan no permite saber qué frenó Cloudflare"}
+              {s.truncated && " · mucho tráfico: entran las IPs con más requests y todas las que tienen alguna señal"}
+              {s.error && <span className="text-red-500"> · {s.error}</span>}</p>
+          ))}
+          {!hostStates.length && <p>Se actualiza cada 10 minutos (los hosts son los de las URLs vigiladas).</p>}
+        </div>
+      )}
+
+      <div className="flex items-center gap-2 flex-wrap">
+        {(["ataque", "sospechoso", "normal", "conocido"] as IpVerdict[]).map((v) => (
+          <button key={v} type="button" onClick={() => toggle(v)}
+                  className={`px-3 py-1.5 rounded-lg text-sm border transition ${verdicts.includes(v) ? VERDICT_STYLE[v] : "border-gray-200 dark:border-navy-700 text-gray-400"}`}>
+            {VERDICT_LABEL[v]} <span className="tabular-nums">{data ? n(data.counts[v] ?? 0) : "…"}</span>
+          </button>
+        ))}
+        <div className="flex rounded-lg overflow-hidden border border-gray-200 dark:border-navy-700 text-sm ml-auto">
+          {([["ip", "Por IP"], ["hour", "Por hora"]] as const).map(([v, l]) => (
+            <button key={v} type="button" onClick={() => setView(v)}
+                    className={`px-3 py-1.5 ${view === v ? "bg-accent text-white" : "text-gray-600 dark:text-gray-300"}`}>{l}</button>
+          ))}
+        </div>
+        <input className="field !py-1.5 !w-56 text-sm" placeholder="Buscar IP o User-Agent" value={q} onChange={(e) => setQ(e.target.value)} />
+        <button type="button" className="btn-secondary !py-1.5 text-sm" onClick={csv} disabled={!rows.length}>CSV</button>
+      </div>
+
+      {view === "ip" && data?.block?.expression && (
+        <Card title={<><h3 className="font-semibold">Atacantes que Cloudflare no está frenando</h3>
+          <p className="text-xs text-gray-400">{data.block.included} IP(s){data.block.left_out > 0 && `, ${data.block.left_out} no entran en una regla`}. Para pasarlas o bloquearlas con una regla personalizada.</p></>}
+              right={<div className="flex gap-2"><Copy text={data.block.list} /></div>}>
+          <div className="flex gap-2 items-start">
+            <code className="text-xs font-mono break-all flex-1 bg-gray-50 dark:bg-navy-900 rounded-lg p-2">{data.block.expression}</code>
+            <Copy text={data.block.expression} />
+          </div>
+        </Card>
+      )}
+
+      <section className="card overflow-x-auto">
+        <table className="w-full text-sm">
+          <thead className="text-xs text-gray-400 text-left">
+            <tr><th className="py-2 px-3 font-medium">IP</th><th className="px-3 font-medium">{view === "ip" ? "Última hora" : "Hora"}</th>
+              <th className="px-3 font-medium text-right">Requests</th><th className="px-3 font-medium">Host</th>
+              <th className="px-3 font-medium">Veredicto</th><th className="px-3 font-medium">Severidad</th>
+              <th className="px-3 font-medium">Tipo de ataque</th><th /></tr>
+          </thead>
+          <tbody>
+            {rows.map((r) => {
+              const k = key(r);
+              return (
+                <Fragment key={k}>
+                  <tr className="border-t border-gray-100 dark:border-navy-700 align-top cursor-pointer hover:bg-gray-50 dark:hover:bg-navy-700/30"
+                      onClick={() => setOpen(open === k ? null : k)}>
+                    <td className="py-2 px-3 font-mono whitespace-nowrap">
+                      {r.ip}<OffenderBadge ip={r.ip} />
+                      <p className="font-sans text-xs text-gray-400">{r.country ? `${flag(r.country)} ${countryName(r.country)}` : "—"}</p>
+                    </td>
+                    <td className="px-3 text-xs whitespace-nowrap">{when("hour" in r ? r.hour : r.last_seen)}
+                      {!("hour" in r) && r.hours > 1 && <p className="text-gray-400">{r.hours} horas</p>}</td>
+                    <td className="px-3 text-right tabular-nums">{n(r.requests)}</td>
+                    <td className="px-3 text-xs">{"host" in r ? r.host : r.hosts.join(", ")}</td>
+                    <td className="px-3"><VerdictBadge v={r.verdict} score={r.score} /></td>
+                    <td className="px-3">{r.severity ? <SevBadge s={r.severity} /> : <span className="text-gray-300">—</span>}</td>
+                    <td className="px-3 text-xs">
+                      {r.types.length ? r.types.map((t) => ATTACK_LABEL[t] ?? t).join(", ") : <span className="text-gray-300">—</span>}
+                      {r.stopped && <p className="mt-1"><ShieldBadge share={r.requests ? r.mitigated / r.requests : undefined} /></p>}
+                    </td>
+                    <td className="px-3 text-right whitespace-nowrap space-x-2" onClick={(e) => e.stopPropagation()}>
+                      {view === "ip" && <button type="button" className="text-[11px] text-accent" onClick={() => showIp(r.ip)}>Horas</button>}
+                      {r.verdict !== "conocido" && <AllowIpButton ip={r.ip} />}
+                    </td>
+                  </tr>
+                  {open === k && (
+                    <tr className="bg-gray-50/60 dark:bg-navy-900/40"><td colSpan={8} className="px-3 py-3"><IpDetail r={r} /></td></tr>
+                  )}
+                </Fragment>
+              );
+            })}
+            {!rows.length && <tr><td colSpan={8} className="py-4 px-3 text-gray-500">
+              {busy || !data ? "Cargando…" : "No hay IPs con estos filtros en este período."}</td></tr>}
+          </tbody>
+        </table>
+        {data?.truncated && <p className="text-xs text-gray-400 px-3 py-2">Se muestran las primeras 1000. Filtrá por host, veredicto o IP para ver el resto.</p>}
+      </section>
     </div>
   );
 }
@@ -1617,6 +1827,7 @@ export default function SecurityPage() {
         {tab === "anomalies" && (data ? <AnomaliesTab data={data} onCheck={check} /> : !err && <p className="text-sm text-gray-400">Cargando…</p>)}
         {tab === "incidents" && <IncidentsTab onChange={() => { load(); loadOffenders(); }} />}
         {tab === "offenders" && <OffendersTab rows={offenders} onReload={loadOffenders} />}
+        {tab === "ips" && <IpsTab />}
         {tab === "firewall" && <FirewallTab />}
         {tab === "geo" && <GeoTab />}
         {tab === "posture" && <PostureTab />}

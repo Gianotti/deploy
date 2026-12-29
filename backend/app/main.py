@@ -55,6 +55,10 @@ async def lifespan(app: FastAPI):
     from app.api.endpoints.security_firewall import sync_job as firewall_sync_job
     scheduler.add_job(firewall_sync_job, "interval", minutes=10, id="firewall_sync", replace_existing=True,
                       max_instances=1, coalesce=True, next_run_time=_dt.utcnow() + _td(minutes=2))
+    # /security → IPs: per-IP hourly verdicts on the watched hosts
+    from app.api.endpoints.security_ips import sync_job as ip_sync_job
+    scheduler.add_job(ip_sync_job, "interval", minutes=10, id="ip_sync", replace_existing=True,
+                      max_instances=1, coalesce=True, next_run_time=_dt.utcnow() + _td(minutes=4))
     from app.api.endpoints.security import load_config as load_security_config
     from app.scheduler import rebuild_security_digest_job
     db5 = SessionLocal()

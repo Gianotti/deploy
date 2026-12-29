@@ -771,6 +771,28 @@ export async function getFirewallEvents(days: number, f: FirewallFilters, offset
 export async function syncFirewall(): Promise<void> {
   await api.post("/security/firewall/sync");
 }
+
+// /security → IPs: per-IP hourly verdicts (own scoring, services/security_ips.py)
+export type IpVerdict = "ataque" | "sospechoso" | "normal" | "conocido";
+export interface IpSignal { id: string; points: number; label: string; type: string | null }
+interface IpBase {
+  ip: string; country: string; requests: number; mitigated: number; ua: string; score: number; verdict: IpVerdict;
+  severity: "" | "low" | "medium" | "high"; types: string[]; signals: IpSignal[]; stopped: boolean;
+}
+export interface IpHourRow extends IpBase { host: string; hour: string; e4xx: number; e5xx: number; peak_rpm: number; paths: string[] }
+export interface IpRollup extends IpBase { hosts: string[]; hours: number; first_seen: string; last_seen: string }
+export interface IpsState { running: boolean; synced_at: string | null; error: string | null;
+  hosts: Record<string, { error?: string | null; synced_at?: string; ips?: number; mode?: string | null; truncated?: boolean }> }
+export interface IpsResponse {
+  hours: number; view: "ip" | "hour"; counts: Record<IpVerdict, number>; hosts: string[]; truncated: boolean; state: IpsState;
+  ips?: IpRollup[]; rows?: IpHourRow[]; block?: FwBlock;
+}
+export async function getSecurityIps(p: { hours: number; host: string; verdict: string; q: string; view: "ip" | "hour" }): Promise<IpsResponse> {
+  return (await api.get<IpsResponse>("/security/ips", { params: p })).data;
+}
+export async function syncSecurityIps(): Promise<void> {
+  await api.post("/security/ips/sync");
+}
 export async function getBlockedCountries(days = 7): Promise<BlockedCountries> {
   return (await api.get<BlockedCountries>("/security/geo", { params: { days } })).data;
 }

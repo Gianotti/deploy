@@ -82,3 +82,30 @@ class SecurityFirewallEvent(Base):
     count = Column(Integer, nullable=False, default=1)
     stopped = Column(Boolean, nullable=False, default=True)
     origin = Column(String(16), nullable=False, default="firewall")
+
+
+class SecurityIpHour(Base):
+    """One IP on one watched host in one UTC hour ("IPs" in /security): what it did and our verdict
+    (services/security_ips.py). `types` and `signals` are JSON. Kept 35 days. Lists residential IPs:
+    admin only, never under /public."""
+    __tablename__ = "security_ip_hours"
+    __table_args__ = (UniqueConstraint("ip", "host", "hour", name="uq_security_ip_hours_ip_host_hour"),)
+
+    id = Column(Integer, primary_key=True)
+    ip = Column(String, nullable=False, index=True)
+    host = Column(String, nullable=False, index=True)
+    hour = Column(DateTime(timezone=True), nullable=False, index=True)
+    country = Column(String(8), nullable=False, default="")
+    requests = Column(Integer, nullable=False, default=0)
+    e4xx = Column(Integer, nullable=False, default=0)
+    e5xx = Column(Integer, nullable=False, default=0)
+    mitigated = Column(Integer, nullable=False, default=0)
+    peak_rpm = Column(Integer, nullable=False, default=0)
+    ua = Column(Text, nullable=False, default="")
+    paths = Column(Text, nullable=False, default="[]")
+    score = Column(Integer, nullable=False, default=0, index=True)
+    verdict = Column(String(16), nullable=False, default="normal", index=True)
+    severity = Column(String(16), nullable=False, default="")
+    types = Column(Text, nullable=False, default="[]")
+    signals = Column(Text, nullable=False, default="[]")
+    updated_at = Column(DateTime(timezone=True), nullable=False)
