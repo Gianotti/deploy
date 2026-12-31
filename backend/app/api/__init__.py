@@ -1,5 +1,5 @@
 from fastapi import APIRouter
-from app.api.endpoints import auth, countries, clients, promotions, deploy_rules, deploy_windows, public, notifications, ga4, tracking, repositories, teams, cloudflare, executive, integrators, integrator_reports, api_keys, security, security_exposure, security_firewall, security_ips, panic
+from app.api.endpoints import auth, countries, clients, promotions, deploy_rules, deploy_windows, public, notifications, ga4, tracking, repositories, teams, cloudflare, executive, integrators, integrator_reports, api_keys, security, security_exposure, security_firewall, security_ips, security_redirects, panic
 
 api_router = APIRouter()
 api_router.include_router(auth.router)
@@ -23,4 +23,5 @@ api_router.include_router(security.router)
 api_router.include_router(security_exposure.router)
 api_router.include_router(security_firewall.router)
 api_router.include_router(security_ips.router)
+api_router.include_router(security_redirects.router)
 api_router.include_router(panic.router)

@@ -1,5 +1,6 @@
 "use client";
 import PanicTab, { PanicBanner } from "@/components/security/Panic";
+import RedirectsTab from "@/components/security/Redirects";
 
 /**
  * /security (admin only): anomalies on the watched endpoints (checked every 10 min by the backend),
@@ -21,14 +22,14 @@ import {
   type SecurityKind, type SecurityOffender, type SecurityReportPreview, type SecurityOverview, type SecurityScan, type Severity, type ZonePosture,
 } from "@/lib/api";
 
-type Tab = "panic" | "anomalies" | "incidents" | "offenders" | "ips" | "firewall" | "geo" | "posture" | "exposure" | "investigate" | "config";
+type Tab = "panic" | "redirects" | "anomalies" | "incidents" | "offenders" | "ips" | "firewall" | "geo" | "posture" | "exposure" | "investigate" | "config";
 const TABS: { id: Tab; label: string }[] = [
   { id: "anomalies", label: "Anomalías" }, { id: "incidents", label: "Incidentes" }, { id: "offenders", label: "IPs reincidentes" },
   { id: "ips", label: "IPs" },
   { id: "firewall", label: "Firewall / WAF" },
   { id: "geo", label: "Países bloqueados" },
   { id: "posture", label: "Postura" }, { id: "exposure", label: "Exposición" },
-  { id: "investigate", label: "Investigar" }, { id: "config", label: "Configuración" },
+  { id: "investigate", label: "Investigar" }, { id: "redirects", label: "↪️ Redirects" }, { id: "config", label: "Configuración" },
   { id: "panic", label: "🚨 Antipánico" },
 ];
 const KIND_LABEL: Record<SecurityKind, string> = { login: "Login", payments: "Pagos", api: "API", public: "Público" };
@@ -1824,6 +1825,7 @@ export default function SecurityPage() {
         {tab !== "panic" && <PanicBanner onOpen={() => setTab("panic")} />}
         {err && <Notice tone="error">{err}</Notice>}
         {tab === "panic" && <PanicTab />}
+        {tab === "redirects" && <RedirectsTab />}
         {tab === "anomalies" && (data ? <AnomaliesTab data={data} onCheck={check} /> : !err && <p className="text-sm text-gray-400">Cargando…</p>)}
         {tab === "incidents" && <IncidentsTab onChange={() => { load(); loadOffenders(); }} />}
         {tab === "offenders" && <OffendersTab rows={offenders} onReload={loadOffenders} />}

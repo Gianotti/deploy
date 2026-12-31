@@ -1306,3 +1306,39 @@ export async function deactivatePanic(clientId: number, reason: string) {
 export async function savePanicConfig(body: { page_url: string; message: string }) {
   return (await api.post("/panic/config", body)).data;
 }
+
+// /security → Redirects: old URLs sent somewhere harmless by a Cloudflare Single Redirect
+export type RedirectState = "active" | "outdated" | "disabled" | "missing" | null;
+export interface SecurityRedirect {
+  id: number; host: string; path: string; match: "prefix" | "exact"; target: string; status_code: number;
+  preserve_query: boolean; enabled: boolean; note: string; created_at: string; created_by: string;
+  updated_at?: string; updated_by?: string; applied_at?: string; error?: string | null; zone?: string; syntax?: string;
+  state?: RedirectState; live_error?: string | null; position?: number | null; zone_rules?: number;
+}
+export interface RedirectInput {
+  source: string; match: "prefix" | "exact"; target: string; status_code: number; preserve_query: boolean; enabled: boolean; note: string;
+}
+export interface RedirectsOverview {
+  configured: boolean; items: SecurityRedirect[]; hosts: string[]; live_error: string | null;
+  config: { default_target: string; maintenance_page: string | null; nowhere: string };
+  log: { at: string; action: string; by: string; id: number; source: string; target: string; error: string | null }[];
+}
+export interface RedirectHits { hours?: number; requests?: number; redirected?: number; ips?: number; statuses?: Record<string, number>; error?: string }
+export async function getRedirects(live = true): Promise<RedirectsOverview> {
+  return (await api.get<RedirectsOverview>("/security/redirects", { params: { live } })).data;
+}
+export async function createRedirect(body: RedirectInput): Promise<SecurityRedirect> {
+  return (await api.post<SecurityRedirect>("/security/redirects", body)).data;
+}
+export async function updateRedirect(id: number, body: RedirectInput): Promise<SecurityRedirect> {
+  return (await api.put<SecurityRedirect>(`/security/redirects/${id}`, body)).data;
+}
+export async function deleteRedirect(id: number): Promise<void> {
+  await api.delete(`/security/redirects/${id}`);
+}
+export async function getRedirectHits(id: number, hours = 24): Promise<RedirectHits> {
+  return (await api.get<RedirectHits>(`/security/redirects/${id}/hits`, { params: { hours } })).data;
+}
+export async function saveRedirectsConfig(default_target: string) {
+  return (await api.post("/security/redirects/config", { default_target })).data;
+}
