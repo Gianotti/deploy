@@ -1315,6 +1315,7 @@ export interface SecurityRedirect {
   updated_at?: string; updated_by?: string; applied_at?: string; error?: string | null; zone?: string; syntax?: string;
   state?: RedirectState; live_error?: string | null; position?: number | null; zone_rules?: number;
   last_24h?: RedirectCounts & { ips: number };
+  zone_states?: { zone: string; state: RedirectState; position: number | null; zone_rules: number }[];
 }
 export interface RedirectInput {
   source: string; match: "prefix" | "exact"; target: string; status_code: number; preserve_query: boolean; enabled: boolean; note: string;
@@ -1327,12 +1328,12 @@ export interface RedirectsOverview {
 }
 export interface RedirectCounts { requests: number; redirected: number; origin: number; stopped: number }
 export interface RedirectIp extends RedirectCounts {
-  ip: string; country: string; hours: number; first_seen: string; last_seen: string; ua: string; uas: number;
+  ip: string; country: string; hours: number; first_seen: string; last_seen: string; ua: string; uas: number; hosts?: string[];
 }
 export interface RedirectTraffic {
   days: number; since: string | null; running: boolean;
   totals: RedirectCounts & { ips: number }; series: (RedirectCounts & { t: string })[];
-  countries: Record<string, number>; paths: Record<string, number>; statuses: Record<string, number>; ips: RedirectIp[];
+  countries: Record<string, number>; paths: Record<string, number>; statuses: Record<string, number>; hosts: Record<string, number>; ips: RedirectIp[];
   state: { error?: string | null; synced_at?: string; truncated?: boolean };
 }
 export async function getRedirects(live = true): Promise<RedirectsOverview> {

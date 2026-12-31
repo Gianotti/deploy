@@ -45,7 +45,7 @@ _sync_lock = threading.Lock()
 _sync_state: dict = {"running": False, "synced_at": None, "error": None, "items": {}}
 
 _TRAFFIC_QUERY = """query($z:String!,$f:ZoneHttpRequestsAdaptiveGroupsFilter_InputObject!){viewer{zones(filter:{zoneTag:$z}){
- ips: httpRequestsAdaptiveGroups(limit:%d,orderBy:[count_DESC],filter:$f){count dimensions{datetimeHour clientIP clientCountryName clientRequestPath edgeResponseStatus originResponseStatus}}
+ ips: httpRequestsAdaptiveGroups(limit:%d,orderBy:[count_DESC],filter:$f){count dimensions{datetimeHour clientIP clientCountryName clientRequestHTTPHost clientRequestPath edgeResponseStatus originResponseStatus}}
  uas: httpRequestsAdaptiveGroups(limit:5000,orderBy:[count_DESC],filter:$f){count dimensions{datetimeHour clientIP userAgent}}
 }}}""" % ROW_LIMIT
 
@@ -68,11 +68,20 @@ def _creds(db: Session) -> dict:
     return creds
 
 
-def _zone(creds: dict, host: str) -> dict:
-    z = cf.resolve_zone(host, cf.list_zones(creds["account_id"], creds["api_token"]))
-    if not z:
+def _zones_for(host: str, zones: list[dict]) -> list[dict]:
+    """Zones that get the rule: the host's zone, or every zone of the account for a `*` host."""
+    hint = rd.zone_hint(host)
+    if hint is None:
+        return list(zones)
+    z = cf.resolve_zone(hint, zones)
+    return [z] if z else []
+
+
+def _zones(creds: dict, host: str) -> list[dict]:
+    zs = _zones_for(host, cf.list_zones(creds["account_id"], creds["api_token"]))
+    if not zs:
         raise RuntimeError(f"{host} no está en ninguna zona de la cuenta de Cloudflare")
-    return z
+    return zs
 
 
 def _is_syntax_error(d: dict) -> bool:
@@ -89,10 +98,7 @@ def _send(token: str, zone_id: str, rs: dict | None, rule: dict | None, body: di
     return cf._request(token, "POST", f"{base}/{rs['id']}/rules", body)     # appended: the panic rule stays first
 
 
-def _apply(creds: dict, r: dict) -> dict:
-    """Creates or updates this entry's rule. Returns {zone_id, zone, rule_id, syntax}."""
-    token = creds["api_token"]
-    z = _zone(creds, r["host"])
+def _apply_zone(token: str, z: dict, r: dict) -> dict:
     rs, err = _entrypoint(token, z["id"])
     if err:
         raise RuntimeError(err)
@@ -102,34 +108,66 @@ def _apply(creds: dict, r: dict) -> dict:
     syntax = "wildcard"
     d = _send(token, z["id"], rs, mine[0] if mine else None, rd.rule_body(r, syntax))
     if not d.get("success") and _is_syntax_error(d):
+        if rd.needs_wildcard(r):
+            raise RuntimeError("esta zona no acepta el operador wildcard, así que no se pueden usar comodines (*): "
+                               + _cf_error(d, "al guardar la regla de redirect"))
         syntax = "starts_with"
         d = _send(token, z["id"], rs, mine[0] if mine else None, rd.rule_body(r, syntax))
     if not d.get("success"):
-        print(f"[redirects] {r['host']}{r['path']}: {json.dumps(d)[:800]}", flush=True)
+        print(f"[redirects] {r['host']}{r['path']} in {z['name']}: {json.dumps(d)[:800]}", flush=True)
         raise RuntimeError(_cf_error(d, "al guardar la regla de redirect"))
     rid = next((x["id"] for x in d["result"].get("rules") or [] if rd.is_ours(x, r["id"])), "")
     return {"zone_id": z["id"], "zone": z["name"], "rule_id": rid, "syntax": syntax}
 
 
+def _apply(creds: dict, r: dict) -> dict:
+    """Creates or updates this entry's rule in every zone it belongs to (several for a `*` host), and
+    removes it from zones it no longer belongs to. Raises when no zone could be applied; a partial
+    apply keeps the zones that worked and reports the rest in `error`."""
+    token = creds["api_token"]
+    zs = _zones(creds, r["host"])
+    want = {z["id"] for z in zs}
+    for zid in _stored_zone_ids(r) - want:
+        _remove_zone(token, zid, r)
+    done, errors = [], []
+    for z in zs:
+        try:
+            done.append(_apply_zone(token, z, r))
+        except Exception as e:
+            errors.append(f"{z['name']}: {e}")
+    if not done:
+        raise RuntimeError("; ".join(errors)[:400])
+    return {"zones": done, "zone_id": done[0]["zone_id"], "zone": ", ".join(d["zone"] for d in done),
+            "rule_id": done[0]["rule_id"], "syntax": done[0]["syntax"], "partial_error": "; ".join(errors)[:400] or None}
+
+
+def _stored_zone_ids(r: dict) -> set[str]:
+    ids = {z.get("zone_id") for z in r.get("zones") or []} | {r.get("zone_id")}
+    return ids - {None, ""}
+
+
+def _remove_zone(token: str, zid: str, r: dict) -> int:
+    rs, err = _entrypoint(token, zid)
+    if err:
+        raise RuntimeError(err)
+    removed = 0
+    for x in (rs or {}).get("rules") or []:
+        if rd.is_ours(x, r["id"]):
+            d = cf._request(token, "DELETE", f"/zones/{zid}/rulesets/{rs['id']}/rules/{x['id']}")
+            if not d.get("success"):
+                raise RuntimeError(_cf_error(d, "al borrar la regla (DELETE)"))
+            removed += 1
+    return removed
+
+
 def _remove(creds: dict, r: dict) -> int:
     token = creds["api_token"]
-    zone_ids = {r.get("zone_id")} - {None, ""}
+    zone_ids = _stored_zone_ids(r)
     try:
-        zone_ids.add(_zone(creds, r["host"])["id"])
+        zone_ids |= {z["id"] for z in _zones(creds, r["host"])}
     except RuntimeError:
         pass
-    removed = 0
-    for zid in zone_ids:
-        rs, err = _entrypoint(token, zid)
-        if err:
-            raise RuntimeError(err)
-        for x in (rs or {}).get("rules") or []:
-            if rd.is_ours(x, r["id"]):
-                d = cf._request(token, "DELETE", f"/zones/{zid}/rulesets/{rs['id']}/rules/{x['id']}")
-                if not d.get("success"):
-                    raise RuntimeError(_cf_error(d, "al borrar la regla (DELETE)"))
-                removed += 1
-    return removed
+    return sum(_remove_zone(token, zid, r) for zid in zone_ids)
 
 
 def _log(db: Session, action: str, r: dict, user: User, error: str = "") -> None:
@@ -156,21 +194,34 @@ def overview(live: bool = True, db: Session = Depends(get_db)):
     if live and creds and items:
         try:
             zones = cf.list_zones(creds["account_id"], creds["api_token"])
-            zmap = {r["id"]: cf.resolve_zone(r["host"], zones) for r in items}
-            ids = {z["id"] for z in zmap.values() if z}
+            zmap = {r["id"]: _zones_for(r["host"], zones) for r in items}
+            ids = {z["id"] for zs in zmap.values() for z in zs}
             with ThreadPoolExecutor(max_workers=6) as ex:
                 eps = dict(zip(ids, ex.map(lambda z: _entrypoint(creds["api_token"], z), ids)))
+            rank = {"active": 0, "outdated": 1, "disabled": 2, "missing": 3}
             for r in items:
-                z = zmap.get(r["id"])
-                if not z:
+                zs = zmap.get(r["id"]) or []
+                if not zs:
                     r["state"], r["live_error"] = None, "El host no está en ninguna zona de Cloudflare"
                     continue
-                rs, err = eps.get(z["id"], (None, None))
-                rule = next((x for x in (rs or {}).get("rules") or [] if rd.is_ours(x, r["id"])), None)
-                r["zone"] = z["name"]
-                r["state"], r["live_error"] = (None, err) if err else (rd.rule_state(rule, r), None)
-                r["position"] = next((i + 1 for i, x in enumerate((rs or {}).get("rules") or []) if x is rule), None)
-                r["zone_rules"] = len((rs or {}).get("rules") or [])
+                states, errs, per_zone = [], [], []
+                for z in zs:
+                    rs, err = eps.get(z["id"], (None, None))
+                    if err:
+                        errs.append(f"{z['name']}: {err}")
+                        continue
+                    rules = (rs or {}).get("rules") or []
+                    rule = next((x for x in rules if rd.is_ours(x, r["id"])), None)
+                    st = rd.rule_state(rule, r)
+                    states.append(st)
+                    per_zone.append({"zone": z["name"], "state": st, "zone_rules": len(rules),
+                                     "position": next((i + 1 for i, x in enumerate(rules) if x is rule), None)})
+                r["zone"] = zs[0]["name"] if len(zs) == 1 else f"{len(zs)} zonas"
+                r["zone_states"] = per_zone
+                r["state"] = max(states, key=rank.get) if states else None
+                r["live_error"] = "; ".join(errs)[:300] or None
+                if len(per_zone) == 1:
+                    r["position"], r["zone_rules"] = per_zone[0]["position"], per_zone[0]["zone_rules"]
         except Exception as e:
             live_error = str(e)[:300]
     since = sa.now_utc() - timedelta(hours=24)
@@ -206,10 +257,12 @@ def _sync(db: Session, creds: dict, r: dict) -> str:
     """Puts Cloudflare in line with the entry (enabled → rule, paused → no rule). Returns an error text or ''."""
     try:
         if r["enabled"]:
-            r.update(_apply(creds, r), applied_at=cf._iso(sa.now_utc()), error=None)
+            res = _apply(creds, r)
+            partial = res.pop("partial_error", None)
+            r.update(res, applied_at=cf._iso(sa.now_utc()), error=partial)
         else:
             _remove(creds, r)
-            r.update(rule_id=None, error=None)
+            r.update(rule_id=None, zones=[], error=None)
         return ""
     except Exception as e:
         r["error"] = str(e)[:400]
@@ -252,7 +305,7 @@ def update(rid: int, payload: RedirectIn, db: Session = Depends(get_db), user: U
             raise HTTPException(409, f"Ya hay un redirect para {rd.source_url(dup)}")
         was = r["enabled"]
         moved = r["host"] != data["host"]
-        if moved and r.get("zone_id"):
+        if moved and _stored_zone_ids(r):
             try:
                 _remove(creds, r)            # the old host may be in another zone
             except Exception as e:
@@ -340,20 +393,30 @@ def _store_hours(db: Session, r: dict, hours: dict[str, dict], now: datetime) ->
     db.commit()
 
 
-def _fetch_redirect(db: Session, creds: dict, zone: dict, r: dict, now: datetime) -> dict:
-    """Current + previous hour; the first time for this redirect, up to 24 h back (the plan may keep less)."""
+def _fetch_redirect(db: Session, creds: dict, zones: list[dict], r: dict, now: datetime) -> dict:
+    """Current + previous hour in each of the redirect's zones; the first time, up to 24 h back (the
+    plan may keep less)."""
     cur = now.replace(minute=0, second=0, microsecond=0)
     seen = db.query(EH.id).filter(EH.endpoint_key == rd.hour_key(r)).first() is not None
-    backs = [1] if seen else [24, 6, 1]
-    err = None
-    for back in backs:
-        try:
-            hours, truncated = fetch(creds, zone["id"], r, cur - timedelta(hours=back), now)
-            _store_hours(db, r, hours, now)
-            return {"hours": hours, "truncated": truncated, "error": None}
-        except CloudflareRefused as e:
-            err = str(e)
-    raise CloudflareRefused(err or "Cloudflare no devolvió el tráfico")
+    parts, truncated, errors = [], False, []
+    for z in zones:
+        err = None
+        for back in ([1] if seen else [24, 6, 1]):
+            try:
+                hours, trunc = fetch(creds, z["id"], r, cur - timedelta(hours=back), now)
+                parts.append(hours)
+                truncated = truncated or trunc
+                err = None
+                break
+            except CloudflareRefused as e:
+                err = str(e)
+        if err:
+            errors.append(f"{z['name']}: {err}" if len(zones) > 1 else err)
+    if not parts:
+        raise CloudflareRefused("; ".join(errors)[:300] or "Cloudflare no devolvió el tráfico")
+    hours = rd.merge_hours(parts)
+    _store_hours(db, r, hours, now)
+    return {"hours": hours, "truncated": truncated, "error": "; ".join(errors)[:300] or None}
 
 
 def sync() -> dict:
@@ -372,14 +435,14 @@ def sync() -> dict:
         fetched: dict[int, dict] = {}
         for r in items:
             st = _sync_state["items"].setdefault(r["id"], {})
-            z = cf.resolve_zone(r["host"], zones)
-            if not z:
+            zs = _zones_for(r["host"], zones)
+            if not zs:
                 st.update(error="El host no está en ninguna zona de Cloudflare", synced_at=cf._iso(now))
                 continue
             try:
-                res = _fetch_redirect(db, creds, z, r, now)
+                res = _fetch_redirect(db, creds, zs, r, now)
                 fetched[r["id"]] = res["hours"]
-                st.update(error=None, synced_at=cf._iso(now), truncated=res["truncated"])
+                st.update(error=res["error"], synced_at=cf._iso(now), truncated=res["truncated"])
             except Exception as e:
                 db.rollback()
                 st.update(error=str(e)[:300], synced_at=cf._iso(now))
@@ -407,18 +470,20 @@ def _feed_ips(db: Session, items: list[dict], fetched: dict[int, dict], now: dat
     """IPs that hit an old URL go to /security → IPs with the `dead_url` signal. Watched hosts already
     get it from the `ip_sync` job (it sees the whole host); the others are written from here."""
     watched = {w["host"] for w in _watched(db)}
+    rs = [r for r in items if r["id"] in fetched]
     by_host: dict[str, list[dict]] = {}
-    for r in items:
-        if r["host"] not in watched and r["id"] in fetched:
-            by_host.setdefault(r["host"], []).append(r)
+    for a in rd.ip_aggs(rs, fetched).values():
+        if a["host"] not in watched:
+            by_host.setdefault(a["host"], []).append(a)
     if not by_host:
         return
     cfg = load_config(db)
     integ, allow, probe = integrators_brief(db), allow_rules(db), probe_ua(db)
-    for host, rs in by_host.items():
-        ctx = {"endpoints": [], "countries": cfg.countries, "integrators": integ, "probe_ua": probe, "dead": rs,
+    for host, aggs in by_host.items():
+        ctx = {"endpoints": [], "countries": cfg.countries, "integrators": integ, "probe_ua": probe,
+               "dead": [r for r in items if rd.host_matches(host, r)],
                "allow": [a for a in sa.active_allow(allow, now, host) if a["type"] in ("ip", "ua")]}
-        rows = [si.assess(a, ctx) for a in rd.ip_aggs(rs, fetched).values()]
+        rows = [si.assess(a, ctx) for a in aggs]
         try:
             store_ip_hours(db, host, rows, now)
         except Exception as e:

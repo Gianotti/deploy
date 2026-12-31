@@ -22,24 +22,47 @@ LOG_KEEP = 300
 MAX_NOTE = 300
 # "to nowhere": the client is sent to its own machine, nothing of ours answers it
 NOWHERE = "http://127.0.0.1/"
-_BAD_PATH = re.compile(r'[\s"\\*?#%]')
+_BAD_PATH = re.compile(r'[\s"\\?#%]')
+ANY_HOST = "*"
+
+
+def is_wild(v: str) -> bool:
+    return "*" in (v or "")
 
 
 def parse_source(url: str) -> tuple[str, str]:
-    """'https://www.api.tienda.com/payments/v1/' → ('api.tienda.com', '/payments/v1'). Raises ValueError."""
+    """'https://www.api.tienda.com/payments/v1/' → ('api.tienda.com', '/payments/v1'). `*` is a wildcard
+    anywhere (any characters, like Cloudflare's `wildcard` operator): '*/payments/v1' or '/payments/v1'
+    → ('*', '/payments/v1') = every host of every zone; '*.tienda.com/x', 'tienda.com/*/v1'. Raises ValueError."""
     raw = (url or "").strip()
     if not raw:
         raise ValueError("Poné la URL vieja que se quiere redirigir")
-    if "://" not in raw:
-        raw = "https://" + raw
-    parts = urlsplit(raw)
-    host = cf.normalize_host(parts.netloc)
-    if not host or "." not in host or not re.fullmatch(r"[a-z0-9.-]+", host):
-        raise ValueError("La URL tiene que tener un host, por ejemplo api.tienda.com/payments/v1")
-    if parts.query or parts.fragment:
+    if raw.startswith("/"):
+        raw = ANY_HOST + raw
+    raw = re.sub(r"^[a-z]+://", "", raw, flags=re.I)
+    host_part, _, rest = raw.partition("/")
+    if "?" in rest or "#" in rest or "?" in host_part or "#" in host_part:
         raise ValueError("Sacá el ?… o #… de la URL: el redirect se arma sobre el path")
-    path = normalize_path(parts.path)
+    host = normalize_host_pattern(host_part)
+    path = normalize_path("/" + rest)
     return host, path
+
+
+def normalize_host_pattern(h: str) -> str:
+    h = re.sub(r"\*{2,}", "*", (h or "").strip().lower())
+    if h == ANY_HOST:
+        return h
+    if is_wild(h):
+        h = h.split(":")[0]
+        if h.startswith("www."):
+            h = h[4:]
+        if not re.fullmatch(r"[a-z0-9.*-]+", h) or "." not in h:
+            raise ValueError("El host con comodín tiene que ser del estilo *.tienda.com (o * para todos)")
+        return h
+    host = cf.normalize_host(h)
+    if not host or "." not in host or not re.fullmatch(r"[a-z0-9.-]+", host):
+        raise ValueError("La URL tiene que tener un host, por ejemplo api.tienda.com/payments/v1 (o */payments/v1 para todos)")
+    return host
 
 
 def normalize_path(path: str) -> str:
@@ -47,17 +70,44 @@ def normalize_path(path: str) -> str:
     if not p.startswith("/"):
         p = "/" + p
     p = re.sub(r"/{2,}", "/", p)
+    p = re.sub(r"\*{2,}", "*", p)
     if len(p) > 1:
         p = p.rstrip("/")
-    if p == "/":
+    if p == "/" or not p.strip("/*"):
         raise ValueError("No se puede redirigir el sitio entero (para eso está el antipánico): poné un path, por ejemplo /payments/v1")
     if _BAD_PATH.search(p):
-        raise ValueError("El path no puede tener espacios, comillas, *, ?, # ni %")
+        raise ValueError("El path no puede tener espacios, comillas, ?, # ni %")
     if p.lower().startswith("/.well-known"):
         raise ValueError("/.well-known no se redirige: lo usan los certificados")
+    if _glob(p).fullmatch("/.well-known/acme-challenge/x") or _glob(p + "/*").fullmatch("/.well-known/acme-challenge/x"):
+        raise ValueError("Ese comodín también agarraría /.well-known, que usan los certificados: hacelo más específico")
     if len(p) > 300:
         raise ValueError("El path es demasiado largo")
     return p
+
+
+def _glob(pattern: str) -> re.Pattern:
+    """Cloudflare `wildcard`: `*` = any characters (slashes too), case-insensitive."""
+    return re.compile("".join(".*" if c == "*" else re.escape(c) for c in pattern), re.I)
+
+
+def host_matches(host: str, r: dict) -> bool:
+    h = cf.normalize_host(host or "") if host else ""
+    if r["host"] == ANY_HOST:
+        return True
+    if is_wild(r["host"]):
+        return bool(_glob(r["host"]).fullmatch(h) or _glob(r["host"]).fullmatch("www." + h))
+    return h in host_variants([r["host"]])
+
+
+def zone_hint(host: str) -> str | None:
+    """The domain whose zone holds the rule, or None = every zone of the account."""
+    if host == ANY_HOST:
+        return None
+    if not is_wild(host):
+        return host
+    tail = host.rsplit("*", 1)[1].lstrip(".-")
+    return tail if "." in tail else None
 
 
 def check_target(target: str, host: str, path: str, match: str) -> str | None:
@@ -68,25 +118,32 @@ def check_target(target: str, host: str, path: str, match: str) -> str | None:
     if len(t) > 1000:
         return "El destino es demasiado largo"
     parts = urlsplit(t)
-    th = cf.normalize_host(parts.netloc)
-    if th in host_variants([host]):
-        tp = (parts.path or "/").rstrip("/") or "/"
-        if tp.lower() == path.lower() or (match == "prefix" and tp.lower().startswith(path.lower() + "/")):
-            return "El destino cae dentro de la misma URL que se redirige: quedaría en un bucle"
+    r = {"host": host, "path": path, "match": match}
+    if host_matches(parts.netloc.split(":")[0], r) and path_matches(parts.path or "/", r):
+        return "El destino cae dentro de la misma URL que se redirige: quedaría en un bucle"
     return None
 
 
+def needs_wildcard(r: dict) -> bool:
+    return is_wild(r["host"]) or is_wild(r["path"])
+
+
 def expression(host: str, path: str, match: str, syntax: str = "wildcard") -> str:
-    """`wildcard` is case-insensitive (it also catches /PAYMENTS/V1); `starts_with` is the fallback for a
-    zone that refuses the operator."""
-    names = " ".join(f'"{h}"' for h in host_variants([host]))
-    hosts = f"(http.host in {{{names}}})"
+    """`wildcard` is case-insensitive (it also catches /PAYMENTS/V1) and takes `*`; `starts_with` is the
+    fallback for a zone that refuses the operator (only for URLs without `*`)."""
+    if host == ANY_HOST:
+        hosts = ""
+    elif is_wild(host):
+        hosts = f'(http.host wildcard "{host}") and '
+    else:
+        names = " ".join(f'"{h}"' for h in host_variants([host]))
+        hosts = f"(http.host in {{{names}}}) and "
     if match == "exact":
-        return f'{hosts} and (http.request.uri.path wildcard "{path}")' if syntax == "wildcard" \
-            else f'{hosts} and (http.request.uri.path eq "{path}")'
+        return f'{hosts}(http.request.uri.path wildcard "{path}")' if syntax == "wildcard" \
+            else f'{hosts}(http.request.uri.path eq "{path}")'
     if syntax == "wildcard":
-        return f'{hosts} and (http.request.uri.path wildcard "{path}" or http.request.uri.path wildcard "{path}/*")'
-    return f'{hosts} and (http.request.uri.path eq "{path}" or starts_with(http.request.uri.path, "{path}/"))'
+        return f'{hosts}(http.request.uri.path wildcard "{path}" or http.request.uri.path wildcard "{path}/*")'
+    return f'{hosts}(http.request.uri.path eq "{path}" or starts_with(http.request.uri.path, "{path}/"))'
 
 
 def rule_prefix(rid: int) -> str:
@@ -172,9 +229,9 @@ def hour_key(r: dict) -> str:
 
 
 def path_matches(path: str, r: dict) -> bool:
-    """Same as the rule: case-insensitive, the path itself or (prefix) anything under it."""
-    p, b = (path or "").lower(), r["path"].lower()
-    return p == b or (r["match"] == "prefix" and p.startswith(b + "/"))
+    """Same as the rule: case-insensitive, `*` = any characters, the path itself or (prefix) anything under it."""
+    p = (path or "").rstrip("/") or "/"
+    return bool(_glob(r["path"]).fullmatch(p) or (r["match"] == "prefix" and _glob(r["path"] + "/*").fullmatch(p)))
 
 
 def path_variants(path: str) -> list[str]:
@@ -187,13 +244,23 @@ def path_variants(path: str) -> list[str]:
 
 
 def hits_filter(r: dict, start_iso: str, end_iso: str) -> dict:
+    """Wider than the rule (LIKE `_` is any char, case spellings): collect_hits() keeps the exact match."""
     ors = []
     for v in path_variants(r["path"]):
-        ors.append({"clientRequestPath": v})
+        if is_wild(v):
+            ors.append({"clientRequestPath_like": v.replace("*", "%")})
+        else:
+            ors.append({"clientRequestPath": v})
         if r["match"] == "prefix":
-            ors.append({"clientRequestPath_like": f"{v}/%"})
-    return {"datetime_geq": start_iso, "datetime_lt": end_iso,
-            "clientRequestHTTPHost_in": host_variants([r["host"]]), "OR": ors}
+            ors.append({"clientRequestPath_like": f"{v.replace('*', '%')}/%"})
+    f = {"datetime_geq": start_iso, "datetime_lt": end_iso, "OR": ors}
+    if r["host"] == ANY_HOST:
+        pass
+    elif is_wild(r["host"]):
+        f["clientRequestHTTPHost_like"] = r["host"].replace("*", "%")
+    else:
+        f["clientRequestHTTPHost_in"] = host_variants([r["host"]])
+    return f
 
 
 def outcome(edge: int, origin: int) -> str:
@@ -211,22 +278,28 @@ def collect_hits(z: dict, r: dict) -> dict[str, dict]:
     for g in z.get("ips") or []:
         d = g.get("dimensions") or {}
         path = d.get("clientRequestPath") or ""
-        if not path_matches(path, r):
+        host = d.get("clientRequestHTTPHost") or ""
+        if not path_matches(path, r) or (host and not host_matches(host, r)):
             continue
         n = int(g.get("count") or 0)
         h = hours.setdefault(d.get("datetimeHour") or "", {"requests": 0, "redirected": 0, "origin": 0, "stopped": 0,
-                                                            "statuses": {}, "paths": {}, "countries": {}, "ips": {}})
+                                                            "statuses": {}, "paths": {}, "countries": {}, "hosts": {}, "ips": {}})
         o = outcome(int(d.get("edgeResponseStatus") or 0), int(d.get("originResponseStatus") or 0))
         h["requests"] += n
         h[o] += n
         st = str(d.get("edgeResponseStatus") or 0)
         h["statuses"][st] = h["statuses"].get(st, 0) + n
         h["paths"][path] = h["paths"].get(path, 0) + n
+        if host:
+            h["hosts"][host] = h["hosts"].get(host, 0) + n
         c = d.get("clientCountryName") or ""
         h["countries"][c] = h["countries"].get(c, 0) + n
         ip = d.get("clientIP") or ""
-        e = h["ips"].setdefault(ip, {"requests": 0, "redirected": 0, "origin": 0, "stopped": 0, "country": c, "uas": {}, "statuses": {}})
+        e = h["ips"].setdefault(ip, {"requests": 0, "redirected": 0, "origin": 0, "stopped": 0, "country": c, "uas": {},
+                                     "statuses": {}, "hosts": {}})
         e["requests"] += n
+        if host:
+            e["hosts"][host] = e["hosts"].get(host, 0) + n
         e[o] += n
         e["statuses"][st] = e["statuses"].get(st, 0) + n
     for g in z.get("uas") or []:
@@ -242,11 +315,30 @@ def _top(d: dict, n: int) -> dict:
     return dict(sorted(d.items(), key=lambda kv: -kv[1])[:n])
 
 
+def merge_hours(parts: list[dict[str, dict]]) -> dict[str, dict]:
+    """Hours of the same redirect read from several zones (a `*` host) → one set of hours."""
+    out: dict[str, dict] = {}
+    for hours in parts:
+        for k, d in hours.items():
+            if k not in out:
+                out[k] = d
+                continue
+            m = out[k]
+            for f in ("requests", "redirected", "origin", "stopped", "ips_total"):
+                m[f] = m.get(f, 0) + d.get(f, 0)
+            for f in ("statuses", "paths", "countries", "hosts"):
+                for kk, v in (d.get(f) or {}).items():
+                    m.setdefault(f, {})[kk] = m.get(f, {}).get(kk, 0) + v
+            m["ips"] = {**m.get("ips", {}), **(d.get("ips") or {})}      # an IP hits one zone's hosts per row
+    return out
+
+
 def compact_hour(h: dict) -> dict:
     ips = dict(sorted(h["ips"].items(), key=lambda kv: -kv[1]["requests"])[:KEEP_IPS])
     for e in ips.values():
         e["uas"] = _top(e["uas"], KEEP_UAS)
-    return {**h, "paths": _top(h["paths"], 50), "countries": _top(h["countries"], 50), "ips": ips,
+        e["hosts"] = _top(e.get("hosts") or {}, KEEP_UAS)
+    return {**h, "paths": _top(h["paths"], 50), "countries": _top(h["countries"], 50), "hosts": _top(h.get("hosts") or {}, 50), "ips": ips,
             "ips_total": len(h["ips"])}
 
 
@@ -257,30 +349,35 @@ def summarize(rows: list[tuple[str, dict]], days: int) -> dict:
     countries: dict[str, int] = {}
     paths: dict[str, int] = {}
     statuses: dict[str, int] = {}
+    hosts: dict[str, int] = {}
     ips: dict[str, dict] = {}
     for hour, d in sorted(rows):
         b = series.setdefault(hour if days <= 1 else hour[:10], {"requests": 0, "redirected": 0, "origin": 0, "stopped": 0})
         for k in tot:
             tot[k] += d.get(k, 0)
             b[k] += d.get(k, 0)
-        for src, dst in ((d.get("countries"), countries), (d.get("paths"), paths), (d.get("statuses"), statuses)):
+        for src, dst in ((d.get("countries"), countries), (d.get("paths"), paths), (d.get("statuses"), statuses),
+                         (d.get("hosts"), hosts)):
             for k, v in (src or {}).items():
                 dst[k] = dst.get(k, 0) + v
         for ip, e in (d.get("ips") or {}).items():
             a = ips.setdefault(ip, {"ip": ip, "country": e.get("country") or "", "requests": 0, "redirected": 0, "origin": 0,
-                                    "stopped": 0, "hours": 0, "first_seen": hour, "last_seen": hour, "uas": {}})
+                                    "stopped": 0, "hours": 0, "first_seen": hour, "last_seen": hour, "uas": {}, "hosts": {}})
             for k in ("requests", "redirected", "origin", "stopped"):
                 a[k] += e.get(k, 0)
             a["hours"] += 1
             a["last_seen"] = hour
             for u, v in (e.get("uas") or {}).items():
                 a["uas"][u] = a["uas"].get(u, 0) + v
+            for u, v in (e.get("hosts") or {}).items():
+                a["hosts"][u] = a["hosts"].get(u, 0) + v
     out_ips = []
     for a in sorted(ips.values(), key=lambda x: (-x["requests"], x["ip"])):
         ua = max(a["uas"], key=a["uas"].get) if a["uas"] else ""
-        out_ips.append({**{k: v for k, v in a.items() if k != "uas"}, "ua": ua, "uas": len(a["uas"])})
+        out_ips.append({**{k: v for k, v in a.items() if k not in ("uas", "hosts")}, "ua": ua, "uas": len(a["uas"]),
+                        "hosts": sorted(a["hosts"], key=lambda h: -a["hosts"][h])})
     return {"totals": {**tot, "ips": len(ips)}, "series": [{"t": k, **v} for k, v in series.items()],
-            "countries": _top(countries, 20), "paths": _top(paths, 20), "statuses": _top(statuses, 10), "ips": out_ips}
+            "countries": _top(countries, 20), "paths": _top(paths, 20), "hosts": _top(hosts, 20), "statuses": _top(statuses, 10), "ips": out_ips}
 
 
 def _median(xs: list[int]) -> float:
@@ -354,15 +451,22 @@ def alert_text(r: dict, a: dict, base_url: str = "") -> str:
     return "\n".join(x for x in lines if x)
 
 
-def ip_aggs(host_redirects: list[dict], hours_by_redirect: dict[int, dict[str, dict]]) -> dict[tuple, dict]:
-    """Per (hour, IP) aggregates in the shape security_ips.assess() takes, for IPs that hit the
-    redirected URLs of one host (merged across that host's redirects)."""
+def ip_aggs(redirects: list[dict], hours_by_redirect: dict[int, dict[str, dict]]) -> dict[tuple, dict]:
+    """Per (hour, IP, host) aggregates in the shape security_ips.assess() takes, for IPs that hit the
+    redirected URLs (merged across redirects). An IP goes to the host it hit most (the redirect's own
+    host when the data has no host)."""
     out: dict[tuple, dict] = {}
-    for r in host_redirects:
+    for r in redirects:
         for hour, d in (hours_by_redirect.get(r["id"]) or {}).items():
             for ip, e in (d.get("ips") or {}).items():
-                a = out.setdefault((hour, ip), {"hour": hour, "ip": ip, "requests": 0, "country": e.get("country") or "",
-                                                "status": {}, "paths": {}, "uas": {}, "peak_rpm": 0, "scan": {}, "mitigated": 0})
+                hs = e.get("hosts") or {}
+                host = max(hs, key=hs.get) if hs else r["host"]
+                if host == ANY_HOST or is_wild(host):
+                    continue
+                host = cf.normalize_host(host)
+                a = out.setdefault((hour, ip, host), {"hour": hour, "ip": ip, "host": host, "requests": 0,
+                                                      "country": e.get("country") or "", "status": {}, "paths": {},
+                                                      "uas": {}, "peak_rpm": 0, "scan": {}, "mitigated": 0})
                 a["requests"] += e.get("requests", 0)
                 for k, v in (e.get("statuses") or {}).items():
                     a["status"][k] = a["status"].get(k, 0) + v

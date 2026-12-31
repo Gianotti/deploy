@@ -60,8 +60,16 @@ function Form({ data, initial, editing, onCancel, onSaved }: {
         <label className="block">
           <span className="field-label">URL vieja que consumen</span>
           <input className="field font-mono" list="redirect-hosts" value={f.source} onChange={(e) => set("source")(e.target.value)}
-                 placeholder="api.tienda.com/payments/v1" />
-          <datalist id="redirect-hosts">{data.hosts.map((h) => <option key={h} value={`${h}/`} />)}</datalist>
+                 placeholder="api.tienda.com/payments/v1  ·  */payments/v1" />
+          <datalist id="redirect-hosts">
+            <option value="*/" />
+            {data.hosts.map((h) => <option key={h} value={`${h}/`} />)}
+          </datalist>
+          <span className="text-[11px] text-gray-400">
+            Podés usar <span className="font-mono">*</span> como comodín: <span className="font-mono">*/payments/v1</span> = en todos los sitios
+            (todas las zonas), <span className="font-mono">*.tienda.com/…</span> = los subdominios,{" "}
+            <span className="font-mono">tienda.com/*/payments/v1</span> = con cualquier cosa adelante.
+          </span>
         </label>
         <label className="block">
           <span className="field-label">Redirigir a {data.config.default_target && !f.target && <span className="text-gray-400">(vacío = {data.config.default_target})</span>}</span>
@@ -183,6 +191,7 @@ function Traffic({ id }: { id: number }) {
   };
   if (err) return <Box tone="error">{err}</Box>;
   if (!t) return <p className="text-xs text-gray-400">Cargando…</p>;
+  const multiHost = Object.keys(t.hosts ?? {}).length > 1;
   const ips = t.ips.filter((i) => !q || i.ip.includes(q) || i.country.includes(q.toUpperCase()) || i.ua.toLowerCase().includes(q.toLowerCase()));
   const copy = async (text: string, msg: string) => {
     try { await navigator.clipboard.writeText(text); setCopied(msg); } catch { setCopied("No se pudo copiar"); }
@@ -223,6 +232,7 @@ function Traffic({ id }: { id: number }) {
       <Bars t={t} />
       <div className="flex flex-wrap gap-x-6 gap-y-1 text-xs text-gray-500">
         {!!Object.keys(t.countries).length && <span>Países: {Object.entries(t.countries).slice(0, 8).map(([c, v]) => `${flag(c)} ${c || "?"} ${n(v)}`).join(" · ")}</span>}
+        {multiHost && <span>Hosts: {Object.entries(t.hosts).slice(0, 8).map(([h, v]) => `${h} ${n(v)}`).join(" · ")}</span>}
         {!!Object.keys(t.statuses).length && <span>Respuestas: {Object.entries(t.statuses).map(([c, v]) => `${c} ${n(v)}`).join(" · ")}</span>}
       </div>
       {Object.keys(t.paths).length > 1 && (
@@ -248,7 +258,8 @@ function Traffic({ id }: { id: number }) {
             {ips.slice(0, 500).map((i) => (
               <tr key={i.ip} className="border-t border-gray-100 dark:border-navy-700">
                 <td className="py-1 pr-3 font-mono whitespace-nowrap">{i.ip}</td>
-                <td className="pr-3 whitespace-nowrap">{flag(i.country)} {i.country || "?"}</td>
+                <td className="pr-3 whitespace-nowrap">{flag(i.country)} {i.country || "?"}
+                  {multiHost && !!i.hosts?.length && <p className="text-[10px] text-gray-400">{i.hosts.join(", ")}</p>}</td>
                 <td className="pr-3 text-right tabular-nums">{n(i.requests)}</td>
                 <td className={`pr-3 text-right tabular-nums ${i.origin ? "text-red-500" : "text-gray-400"}`}>{n(i.origin)}</td>
                 <td className="pr-3 tabular-nums">{i.hours}</td>
@@ -347,7 +358,9 @@ export default function RedirectsTab() {
                       {!r.enabled ? <span className="text-gray-500">Pausado</span>
                         : r.state ? <span className={STATE[r.state].cls}>{STATE[r.state].label}</span>
                         : <span className="text-gray-400">—</span>}
-                      {r.zone && <p className="text-gray-400">{r.zone}{r.position && ` · regla ${r.position} de ${r.zone_rules}`}</p>}
+                      {r.zone && <p className="text-gray-400" title={(r.zone_states ?? []).map((z) => `${z.zone}: ${(z.state && STATE[z.state]?.label) || "—"}`).join("\n") || undefined}>
+                        {r.zone}{r.position && ` · regla ${r.position} de ${r.zone_rules}`}
+                      </p>}
                       {(r.error || r.live_error) && <p className="text-red-500">{r.error || r.live_error}</p>}
                     </td>
                     <td className="px-3"><Hits r={r} open={openId === r.id} onToggle={() => setOpenId(openId === r.id ? null : r.id)} /></td>

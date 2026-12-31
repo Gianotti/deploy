@@ -11,8 +11,8 @@ R = {"id": 3, "host": "api.tienda.com", "path": "/payments/v1", "match": "prefix
 def test_parse_source():
     assert rd.parse_source("https://www.api.tienda.com/payments/v1/") == ("api.tienda.com", "/payments/v1")
     assert rd.parse_source("api.tienda.com//payments//v1") == ("api.tienda.com", "/payments/v1")
-    for bad in ("", "/payments/v1", "https://tienda.com/", "https://tienda.com/a?x=1", "tienda.com/a b",
-                "tienda.com/.well-known/acme", "tienda.com/a*"):
+    for bad in ("", "https://tienda.com/", "https://tienda.com/a?x=1", "tienda.com/a b",
+                "tienda.com/.well-known/acme", "*/*", "/*", "*/.well-known/x", "*/*known*"):
         with pytest.raises(ValueError):
             rd.parse_source(bad)
 
@@ -98,7 +98,7 @@ def test_collect_and_summarize():
     assert top["ip"] == "1.1.1.1" and top["requests"] == 15 and top["hours"] == 2 and top["ua"] == "curl/8"
     assert len(rd.summarize(sorted(hours.items()), 1)["series"]) == 2
     aggs = rd.ip_aggs([r], {1: hours})
-    a = aggs[("2026-12-31T10:00:00Z", "2.2.2.2")]
+    a = aggs[("2026-12-31T10:00:00Z", "2.2.2.2", "a.com")]
     assert a["paths"] == {"/payments/v1": 4} and a["status"] == {"200": 4}
 
 
@@ -116,3 +116,30 @@ def test_alerts_spike_origin_and_dedup():
     assert [a["kind"] for a in rd.to_alert(r, found, alerted, now)] == ["origin"]
     t = rd.alert_text(r, found[0], "https://x.com")
     assert "6.6.6.6 (RU) 290" in t and "https://x.com/security" in t
+
+
+def test_wildcards():
+    assert rd.parse_source("*/payments/v1") == ("*", "/payments/v1") == rd.parse_source("/payments/v1/")
+    assert rd.parse_source("https://*.Tienda.com/x") == ("*.tienda.com", "/x")
+    assert rd.parse_source("tienda.com/*/payments/v1") == ("tienda.com", "/*/payments/v1")
+    assert rd.zone_hint("*") is None and rd.zone_hint("*.tienda.com") == "tienda.com" and rd.zone_hint("a.com") == "a.com"
+    assert rd.expression("*", "/payments/v1", "exact") == '(http.request.uri.path wildcard "/payments/v1")'
+    assert rd.expression("*.t.com", "/x", "exact").startswith('(http.host wildcard "*.t.com") and ')
+    r = {"host": "*.t.com", "path": "/*/v1", "match": "prefix"}
+    assert rd.needs_wildcard(r) and not rd.needs_wildcard(R)
+    assert rd.host_matches("api.t.com", r) and not rd.host_matches("t.org", r) and rd.host_matches("x.org", {**r, "host": "*"})
+    assert rd.path_matches("/api/V1/pay", r) and not rd.path_matches("/v1", r)
+    assert rd.check_target("https://api.t.com/x/v1/ok", "*.t.com", "/*/v1", "prefix")
+    assert rd.check_target("https://otro.com/x/v1", "*.t.com", "/*/v1", "prefix") is None
+    f = rd.hits_filter(r, "a", "b")
+    assert f["clientRequestHTTPHost_like"] == "%.t.com" and {"clientRequestPath_like": "/%/v1/%"} in f["OR"]
+    assert "clientRequestHTTPHost_in" not in rd.hits_filter({**r, "host": "*"}, "a", "b")
+    z = {"ips": [grp(5, path="/x/v1") | {"dimensions": {**grp(5, path="/x/v1")["dimensions"], "clientRequestHTTPHost": "api.t.com"}},
+                 {"count": 7, "dimensions": {**grp(7, path="/x/v1")["dimensions"], "clientRequestHTTPHost": "t.org"}}]}
+    h = rd.collect_hits(z, r)["2026-12-31T10:00:00Z"]
+    assert h["requests"] == 5 and h["hosts"] == {"api.t.com": 5}
+    m = rd.merge_hours([{"h": {"requests": 2, "redirected": 2, "hosts": {"a": 2}, "ips": {"1": {}}}},
+                        {"h": {"requests": 3, "redirected": 1, "hosts": {"b": 3}, "ips": {"2": {}}}}])["h"]
+    assert m["requests"] == 5 and m["redirected"] == 3 and m["hosts"] == {"a": 2, "b": 3} and set(m["ips"]) == {"1", "2"}
+    aggs = rd.ip_aggs([{**r, "id": 1}], {1: rd.collect_hits(z, r)})
+    assert list(aggs) == [("2026-12-31T10:00:00Z", "1.1.1.1", "api.t.com")]
