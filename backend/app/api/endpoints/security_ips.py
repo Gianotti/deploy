@@ -124,6 +124,14 @@ def _store(db: Session, host: str, rows: list[dict], now: datetime) -> None:
     db.commit()
 
 
+def dead_urls(db: Session) -> dict[str, list[dict]]:
+    """Old URLs of /security → Redirects (paused ones too: nobody legit should call them), by host."""
+    out: dict[str, list[dict]] = {}
+    for r in _get_json(db, "security_redirects") or []:
+        out.setdefault(r["host"], []).append({"id": r["id"], "path": r["path"], "match": r["match"]})
+    return out
+
+
 def sync() -> dict:
     if not _lock.acquire(blocking=False):
         return _state
@@ -141,6 +149,7 @@ def sync() -> dict:
         integ = integrators_brief(db)
         allow = allow_rules(db)
         probe = probe_ua(db)
+        dead = dead_urls(db)
         by_host: dict[str, list[dict]] = {}
         for w in watched:
             by_host.setdefault(w["host"], []).append(w)
@@ -158,7 +167,7 @@ def sync() -> dict:
                    "countries": countries, "integrators": integ,
                    "allow": [r for r in sa.active_allow(allow, now, host) if r["type"] in ("ip", "ua")]
                    + [r for w in ws for r in sa.active_allow(allow, now, w["key"]) if r["type"] in ("ip", "ua") and r.get("endpoint_key")],
-                   "probe_ua": probe}
+                   "probe_ua": probe, "dead": dead.get(host, [])}
             rows = si.keep([si.assess(a, ctx) for a in res["aggs"].values()])
             try:
                 _store(db, host, rows, now)

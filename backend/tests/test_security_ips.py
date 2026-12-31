@@ -116,3 +116,11 @@ def test_to_notify_dedups_and_skips_stopped():
     assert si.prune_notified({"a": (NOW - timedelta(days=8)).isoformat(), "b": NOW.isoformat()}, NOW) == {"b": NOW.isoformat()}
     text = si.chat_text(out, "https://x.com/")
     assert "1.1.1.1 (RU) en a.com" in text and "https://x.com/security" in text
+
+
+def test_dead_url_signal():
+    ctx = {**CTX, "dead": [{"path": "/payments/v1", "match": "prefix"}]}
+    r = si.assess(agg(paths={"/Payments/V1/charge": 8, "/": 2}), ctx)
+    assert "dead_url" in r["types"] and any("/payments/v1 (8)" in s["label"] for s in r["signals"])
+    assert r["verdict"] == "sospechoso"
+    assert "dead_url" not in si.assess(agg(paths={"/payments/v10": 5}), ctx)["types"]

@@ -61,11 +61,58 @@ def test_clean_uses_default_target_and_validates():
     assert rd.next_id(items) == 2 and rd.next_id([]) == 1
 
 
-def test_summarize_hits_and_chat():
-    g = [{"count": 10, "dimensions": {"edgeResponseStatus": 301, "clientIP": "1.1.1.1"}},
-         {"count": 4, "dimensions": {"edgeResponseStatus": 404, "clientIP": "2.2.2.2"}},
-         {"count": 1, "dimensions": {"edgeResponseStatus": 301, "clientIP": "2.2.2.2"}}]
-    s = rd.summarize_hits(g)
-    assert s == {"requests": 15, "redirected": 11, "ips": 2, "statuses": {"301": 11, "404": 4}}
+def test_chat_text():
     t = rd.chat_text("create", {**R, "note": "v1 dado de baja"}, "ana@x.com", datetime(2026, 12, 31, 10, 0, tzinfo=timezone.utc))
     assert "api.tienda.com/payments/v1/* → https://placa.pages.dev/ (301)" in t and "v1 dado de baja" in t
+
+
+def grp(n, hour="2026-12-31T10:00:00Z", ip="1.1.1.1", path="/payments/v1", edge=301, origin=0, country="AR"):
+    return {"count": n, "dimensions": {"datetimeHour": hour, "clientIP": ip, "clientCountryName": country,
+                                        "clientRequestPath": path, "edgeResponseStatus": edge, "originResponseStatus": origin}}
+
+
+def test_matching_and_filter():
+    r = {"id": 1, "host": "api.tienda.com", "path": "/payments/v1", "match": "prefix"}
+    assert rd.path_matches("/Payments/V1/pay", r) and rd.path_matches("/payments/v1", r)
+    assert not rd.path_matches("/payments/v10", r) and not rd.path_matches("/payments/v1/x", {**r, "match": "exact"})
+    f = rd.hits_filter(r, "a", "b")
+    assert {"clientRequestPath": "/PAYMENTS/V1"} in f["OR"] and {"clientRequestPath_like": "/payments/v1/%"} in f["OR"]
+    assert "www.api.tienda.com" in f["clientRequestHTTPHost_in"]
+    assert rd.outcome(301, 0) == "redirected" and rd.outcome(200, 200) == "origin" and rd.outcome(403, 0) == "stopped"
+
+
+def test_collect_and_summarize():
+    r = {"id": 1, "host": "a.com", "path": "/payments/v1", "match": "prefix"}
+    z = {"ips": [grp(10), grp(4, ip="2.2.2.2", edge=200, origin=200, country="RU", path="/payments/v1/x"),
+                 grp(3, ip="2.2.2.2", path="/payments/v10"),                     # not ours (Cloudflare's LIKE is wider)
+                 grp(5, hour="2026-12-31T11:00:00Z", edge=403)],
+         "uas": [{"count": 10, "dimensions": {"datetimeHour": "2026-12-31T10:00:00Z", "clientIP": "1.1.1.1", "userAgent": "curl/8"}}]}
+    hours = rd.collect_hits(z, r)
+    h = hours["2026-12-31T10:00:00Z"]
+    assert h["requests"] == 14 and h["redirected"] == 10 and h["origin"] == 4 and h["ips_total"] == 2
+    assert h["ips"]["1.1.1.1"]["uas"] == {"curl/8": 10} and h["ips"]["2.2.2.2"]["country"] == "RU"
+    s = rd.summarize(sorted(hours.items()), 7)
+    assert s["totals"] == {"requests": 19, "redirected": 10, "origin": 4, "stopped": 5, "ips": 2}
+    assert s["series"] == [{"t": "2026-12-31", "requests": 19, "redirected": 10, "origin": 4, "stopped": 5}]
+    top = s["ips"][0]
+    assert top["ip"] == "1.1.1.1" and top["requests"] == 15 and top["hours"] == 2 and top["ua"] == "curl/8"
+    assert len(rd.summarize(sorted(hours.items()), 1)["series"]) == 2
+    aggs = rd.ip_aggs([r], {1: hours})
+    a = aggs[("2026-12-31T10:00:00Z", "2.2.2.2")]
+    assert a["paths"] == {"/payments/v1": 4} and a["status"] == {"200": 4}
+
+
+def test_alerts_spike_origin_and_dedup():
+    now = datetime(2026, 12, 31, 10, 30, tzinfo=timezone.utc)
+    r = {"id": 1, "host": "a.com", "path": "/payments/v1", "match": "prefix", "enabled": True,
+         "applied_at": "2026-12-30T00:00:00Z"}
+    quiet = {f"2026-12-{d}T{h:02d}:00:00Z": {"requests": 2} for d in (28, 29, 30) for h in range(24)}
+    hit = {"requests": 300, "origin": 25, "ips_total": 3, "ips": {"6.6.6.6": {"requests": 290, "country": "RU"}}}
+    found = rd.alerts(r, {**quiet, "2026-12-31T10:00:00Z": hit}, now)
+    assert [a["kind"] for a in found] == ["spike", "origin"]
+    assert found[0]["usual"] == 0 or found[0]["usual"] <= 2
+    assert not rd.alerts(r, {**quiet, "2026-12-31T10:00:00Z": {"requests": 8}}, now)
+    alerted = {"1|spike": "2026-12-31T08:00:00Z"}
+    assert [a["kind"] for a in rd.to_alert(r, found, alerted, now)] == ["origin"]
+    t = rd.alert_text(r, found[0], "https://x.com")
+    assert "6.6.6.6 (RU) 290" in t and "https://x.com/security" in t

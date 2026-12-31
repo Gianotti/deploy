@@ -28,6 +28,7 @@ from datetime import datetime, timedelta
 from app.services import cloudflare_service as cf
 from app.services import endpoint_security as es
 from app.services import security_anomalies as sa
+from app.services import security_redirects as rd
 
 KEEP_TOP = 200                 # IPs stored per host and hour by requests (plus every one with a signal)
 ATTACK_SCORE = 6
@@ -57,7 +58,9 @@ ATTACK_TYPES = {
     "scraping": "Scraping / bot",
     "bot": "Bot / script",
     "anonymizer": "Tor / anonimizador",
+    "dead_url": "Uso de URL dada de baja",
 }
+DEAD_URL_POINTS = 3
 
 _SCANNER_RX = re.compile("|".join(
     re.escape(p.strip("%")).replace("%", ".*") for p in sa.scanner_patterns(uses_php=True)))
@@ -151,9 +154,14 @@ def _top(d: dict, n: int) -> list[str]:
     return [k for k, _ in sorted(d.items(), key=lambda kv: -kv[1])[:n]]
 
 
+def _top_items(d: dict, n: int) -> list[tuple]:
+    return sorted(d.items(), key=lambda kv: -kv[1])[:n]
+
+
 def assess(a: dict, ctx: dict) -> dict:
     """Score one (hour, IP) aggregate. `ctx`: endpoints [{path_prefix, kind}] of the host, expected
-    countries, integrators [{name, ips, patterns}], allow (active rules), probe_ua."""
+    countries, integrators [{name, ips, patterns}], allow (active rules), probe_ua, dead (the host's
+    redirected old URLs [{path, match}])."""
     req = a["requests"] or 0
     ua_main = _top(a["uas"], 1)[0] if a["uas"] else ""
     signals: list[dict] = []
@@ -223,6 +231,17 @@ def assess(a: dict, ctx: dict) -> dict:
         signals.append(_signal("burst", 3, f"Pico de {a['peak_rpm']} req/min", "burst"))
     if req >= VOLUME_HOUR:
         signals.append(_signal("volume", 2, f"{req} requests en la hora", "scraping"))
+
+    # Old URLs sent away by /security → Redirects: nobody legit should still call them
+    dead = {}
+    for r in ctx.get("dead") or []:
+        n = sum(v for p, v in paths.items() if rd.path_matches(p, r))
+        if n:
+            dead[r["path"]] = dead.get(r["path"], 0) + n
+    if dead:
+        signals.append(_signal("dead_url", DEAD_URL_POINTS,
+                               f"Pega a URL{'s' if len(dead) > 1 else ''} dada{'s' if len(dead) > 1 else ''} de baja: "
+                               + ", ".join(f"{p} ({v})" for p, v in _top_items(dead, 3)), "dead_url"))
 
     # Client
     cls = cf.classify(ua_main, None)

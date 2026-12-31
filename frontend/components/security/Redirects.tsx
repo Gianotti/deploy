@@ -1,10 +1,10 @@
 "use client";
 // /security → Redirects: old URLs that still get hit (e.g. /payments/v1) are sent somewhere harmless by a
 // Cloudflare Single Redirect, before the request reaches the origin. See backend api/endpoints/security_redirects.py.
-import { useCallback, useEffect, useState } from "react";
+import { Fragment, useCallback, useEffect, useState } from "react";
 import {
-  createRedirect, deleteRedirect, extractError, getRedirectHits, getRedirects, saveRedirectsConfig, updateRedirect,
-  type RedirectHits, type RedirectInput, type RedirectsOverview, type SecurityRedirect,
+  createRedirect, deleteRedirect, extractError, getRedirectTraffic, getRedirects, saveRedirectsConfig, syncRedirects, updateRedirect,
+  type RedirectInput, type RedirectTraffic, type RedirectsOverview, type SecurityRedirect,
 } from "@/lib/api";
 
 const when = (iso: string) => new Date(iso).toLocaleString("es-AR", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
@@ -117,17 +117,153 @@ function Form({ data, initial, editing, onCancel, onSaved }: {
   );
 }
 
-function Hits({ id }: { id: number }) {
-  const [h, setH] = useState<RedirectHits | null>(null);
-  useEffect(() => { getRedirectHits(id).then(setH).catch((e) => setH({ error: extractError(e) })); }, [id]);
-  if (!h) return <span className="text-xs text-gray-400">…</span>;
-  if (h.error) return <span className="text-xs text-gray-400" title={h.error}>sin datos</span>;
+function flag(code: string) {
+  if (code === "T1") return "🧅";
+  if (!/^[A-Z]{2}$/.test(code) || code === "XX") return "🏳️";
+  return String.fromCodePoint(0x1f1e6 + code.charCodeAt(0) - 65, 0x1f1e6 + code.charCodeAt(1) - 65);
+}
+
+function Hits({ r, open, onToggle }: { r: SecurityRedirect; open: boolean; onToggle: () => void }) {
+  const t = r.last_24h;
   return (
-    <span className="text-xs" title={Object.entries(h.statuses ?? {}).map(([s, c]) => `${s}: ${n(c)}`).join(" · ")}>
-      <span className="tabular-nums font-medium">{n(h.requests ?? 0)}</span> req · {n(h.ips ?? 0)} IPs
-      <span className="text-gray-400"> ({h.hours} h)</span>
-      {!!h.requests && <p className="text-gray-400">{n(h.redirected ?? 0)} ya redirigidas</p>}
-    </span>
+    <button type="button" onClick={onToggle} className="text-left text-xs">
+      {t ? (
+        <>
+          <span className="tabular-nums font-medium">{n(t.requests)}</span> req · {n(t.ips)} IPs <span className="text-gray-400">(24 h)</span>
+          {!!t.origin && <p className="text-red-500">{n(t.origin)} llegaron al servidor</p>}
+        </>
+      ) : <span className="text-gray-400">sin datos todavía</span>}
+      <p className="text-accent">{open ? "Ocultar detalle ▲" : "Ver quiénes ▼"}</p>
+    </button>
+  );
+}
+
+const DAYS: [number, string][] = [[1, "24 h"], [7, "7 días"], [30, "30 días"]];
+
+function Bars({ t }: { t: RedirectTraffic }) {
+  const max = Math.max(1, ...t.series.map((b) => b.requests));
+  if (!t.series.length) return <p className="text-xs text-gray-400">Sin requests en el período.</p>;
+  const label = (iso: string) => t.days <= 1 ? `${iso.slice(11, 16)} UTC` : new Date(`${iso}T12:00:00Z`).toLocaleDateString("es-AR", { day: "2-digit", month: "2-digit" });
+  return (
+    <div>
+      <div className="flex items-end gap-px h-24">
+        {t.series.map((b) => (
+          <div key={b.t} className="flex-1 min-w-[3px] flex flex-col justify-end h-full"
+               title={`${label(b.t)}: ${n(b.requests)} req · ${n(b.redirected)} redirigidas · ${n(b.origin)} al servidor · ${n(b.stopped)} frenadas`}>
+            {!!b.origin && <div className="bg-red-500" style={{ height: `${(b.origin / max) * 100}%` }} />}
+            {!!b.stopped && <div className="bg-orange-400" style={{ height: `${(b.stopped / max) * 100}%` }} />}
+            <div className="bg-accent/70 rounded-t-sm" style={{ height: `${(b.redirected / max) * 100}%` }} />
+          </div>
+        ))}
+      </div>
+      <div className="flex justify-between text-[10px] text-gray-400 mt-1">
+        <span>{label(t.series[0].t)}</span><span>{label(t.series[t.series.length - 1].t)}</span>
+      </div>
+      <div className="flex gap-3 text-[11px] text-gray-500 mt-1">
+        <span><span className="inline-block w-2 h-2 bg-accent/70 mr-1" />Redirigidas</span>
+        <span><span className="inline-block w-2 h-2 bg-orange-400 mr-1" />Frenadas por Cloudflare</span>
+        <span><span className="inline-block w-2 h-2 bg-red-500 mr-1" />Llegaron al servidor</span>
+      </div>
+    </div>
+  );
+}
+
+function Traffic({ id }: { id: number }) {
+  const [days, setDays] = useState(1);
+  const [t, setT] = useState<RedirectTraffic | null>(null);
+  const [err, setErr] = useState("");
+  const [q, setQ] = useState("");
+  const [copied, setCopied] = useState("");
+  const load = useCallback(() => {
+    getRedirectTraffic(id, days).then((d) => { setT(d); setErr(""); }).catch((e) => setErr(extractError(e)));
+  }, [id, days]);
+  useEffect(() => { load(); }, [load]);
+  const refresh = async () => {
+    try { await syncRedirects(); setTimeout(load, 6000); setCopied("Actualizando desde Cloudflare…"); } catch (e) { setErr(extractError(e)); }
+  };
+  if (err) return <Box tone="error">{err}</Box>;
+  if (!t) return <p className="text-xs text-gray-400">Cargando…</p>;
+  const ips = t.ips.filter((i) => !q || i.ip.includes(q) || i.country.includes(q.toUpperCase()) || i.ua.toLowerCase().includes(q.toLowerCase()));
+  const copy = async (text: string, msg: string) => {
+    try { await navigator.clipboard.writeText(text); setCopied(msg); } catch { setCopied("No se pudo copiar"); }
+  };
+  const csv = () => {
+    const rows = [["ip", "pais", "requests", "redirigidas", "frenadas", "al_servidor", "horas", "primera", "ultima", "user_agent"],
+      ...ips.map((i) => [i.ip, i.country, i.requests, i.redirected, i.stopped, i.origin, i.hours, i.first_seen, i.last_seen, i.ua])];
+    const body = "\ufeff" + rows.map((r) => r.map((v) => `"${String(v).replace(/"/g, '""')}"`).join(";")).join("\n");
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(new Blob([body], { type: "text/csv;charset=utf-8" }));
+    a.download = `redirect-${id}-ips-${t.days}d.csv`;
+    a.click();
+  };
+  return (
+    <div className="space-y-3 bg-gray-50 dark:bg-navy-900/40 rounded-lg p-3">
+      <div className="flex flex-wrap items-center gap-2 text-xs">
+        {DAYS.map(([d, l]) => (
+          <button key={d} type="button" onClick={() => setDays(d)}
+                  className={`px-2 py-0.5 rounded-full border ${days === d ? "border-accent text-accent" : "border-gray-200 dark:border-navy-600 text-gray-500"}`}>{l}</button>
+        ))}
+        <button type="button" className="text-accent ml-auto" onClick={refresh} disabled={t.running}>{t.running ? "Actualizando…" : "Actualizar ahora"}</button>
+      </div>
+      <p className="text-[11px] text-gray-400">
+        Se mide cada 10 min y se guarda por hora (35 días).{t.since && ` Datos desde ${when(t.since)}.`}
+        {t.state.synced_at && ` Última lectura ${when(t.state.synced_at)}.`}
+        {t.state.truncated && " La última hora tuvo tantas combinaciones que Cloudflare devolvió solo las primeras 10.000."}
+      </p>
+      {t.state.error && <Box tone="warn">Cloudflare: {t.state.error}</Box>}
+      <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-center">
+        {([["Requests", t.totals.requests, ""], ["IPs", t.totals.ips, ""], ["Redirigidas", t.totals.redirected, ""],
+           ["Frenadas", t.totals.stopped, "text-orange-500"], ["Al servidor", t.totals.origin, t.totals.origin ? "text-red-500" : ""]] as const).map(([l, v, c]) => (
+          <div key={l} className="card p-2"><p className="text-[11px] text-gray-400">{l}</p><p className={`text-lg font-semibold tabular-nums ${c}`}>{n(v)}</p></div>
+        ))}
+      </div>
+      {!!t.totals.origin && (
+        <Box tone="warn">{n(t.totals.origin)} requests llegaron al servidor sin redirigir (antes de crear la regla, con la regla pausada, o el host no está proxied).</Box>
+      )}
+      <Bars t={t} />
+      <div className="flex flex-wrap gap-x-6 gap-y-1 text-xs text-gray-500">
+        {!!Object.keys(t.countries).length && <span>Países: {Object.entries(t.countries).slice(0, 8).map(([c, v]) => `${flag(c)} ${c || "?"} ${n(v)}`).join(" · ")}</span>}
+        {!!Object.keys(t.statuses).length && <span>Respuestas: {Object.entries(t.statuses).map(([c, v]) => `${c} ${n(v)}`).join(" · ")}</span>}
+      </div>
+      {Object.keys(t.paths).length > 1 && (
+        <p className="text-xs text-gray-500">Rutas: {Object.entries(t.paths).slice(0, 8).map(([p, v]) => <Fragment key={p}><span className="font-mono">{p}</span> {n(v)} · </Fragment>)}</p>
+      )}
+      <div className="flex flex-wrap items-center gap-2">
+        <input className="input text-xs py-1 w-56" placeholder="Buscar IP, país o User-Agent" value={q} onChange={(e) => setQ(e.target.value)} />
+        <button type="button" className="btn-secondary text-xs py-1" disabled={!ips.length}
+                onClick={() => copy(ips.map((i) => i.ip).join("\n"), `${ips.length} IPs copiadas`)}>Copiar IPs</button>
+        <button type="button" className="btn-secondary text-xs py-1" disabled={!ips.length}
+                onClick={() => copy(`ip.src in {${ips.map((i) => i.ip).join(" ")}}`, "Expresión copiada: pegala en una regla de Cloudflare")}>Copiar como regla</button>
+        <button type="button" className="btn-secondary text-xs py-1" disabled={!ips.length} onClick={csv}>CSV</button>
+        {copied && <span className="text-xs text-green-600 dark:text-green-400">{copied}</span>}
+      </div>
+      <div className="overflow-x-auto max-h-96">
+        <table className="w-full text-xs">
+          <thead className="text-gray-400 text-left">
+            <tr><th className="py-1 pr-3 font-medium">IP</th><th className="pr-3 font-medium">País</th><th className="pr-3 font-medium text-right">Requests</th>
+              <th className="pr-3 font-medium text-right">Al servidor</th><th className="pr-3 font-medium">Horas</th><th className="pr-3 font-medium">Última</th>
+              <th className="font-medium">User-Agent</th></tr>
+          </thead>
+          <tbody>
+            {ips.slice(0, 500).map((i) => (
+              <tr key={i.ip} className="border-t border-gray-100 dark:border-navy-700">
+                <td className="py-1 pr-3 font-mono whitespace-nowrap">{i.ip}</td>
+                <td className="pr-3 whitespace-nowrap">{flag(i.country)} {i.country || "?"}</td>
+                <td className="pr-3 text-right tabular-nums">{n(i.requests)}</td>
+                <td className={`pr-3 text-right tabular-nums ${i.origin ? "text-red-500" : "text-gray-400"}`}>{n(i.origin)}</td>
+                <td className="pr-3 tabular-nums">{i.hours}</td>
+                <td className="pr-3 whitespace-nowrap">{when(i.last_seen)}</td>
+                <td className="text-gray-500 break-all" title={i.uas > 1 ? `${i.uas} User-Agents distintos` : undefined}>
+                  {i.ua || "—"}{i.uas > 1 && <span className="text-gray-400"> (+{i.uas - 1})</span>}
+                </td>
+              </tr>
+            ))}
+            {!ips.length && <tr><td colSpan={7} className="py-2 text-gray-400">Nadie le pegó en el período.</td></tr>}
+          </tbody>
+        </table>
+        {ips.length > 500 && <p className="text-[11px] text-gray-400 mt-1">Se muestran 500 de {n(ips.length)}; Copiar y CSV llevan todas.</p>}
+      </div>
+    </div>
   );
 }
 
@@ -139,6 +275,7 @@ export default function RedirectsTab() {
   const [confirmDel, setConfirmDel] = useState<number | null>(null);
   const [busy, setBusy] = useState<number | null>(null);
   const [defTarget, setDefTarget] = useState("");
+  const [openId, setOpenId] = useState<number | null>(null);
 
   const load = useCallback(() => {
     getRedirects().then((d) => { setData(d); setDefTarget(d.config.default_target); }).catch((e) => setErr(extractError(e)));
@@ -168,7 +305,8 @@ export default function RedirectsTab() {
         URLs viejas que ya no sirven pero que siguen recibiendo tráfico (por ejemplo un <span className="font-mono">/payments/v1</span> dado
         de baja). Cada una se redirige en Cloudflare, así esas requests no llegan nunca al servidor. &quot;A la nada&quot; manda al cliente a su
         propia máquina (127.0.0.1), y ahí no le responde nadie. Las reglas se agregan después de las que ya tiene la zona; la del antipánico
-        sigue siendo la primera.
+        sigue siendo la primera. Cada 10 min se cuenta quién sigue pegándole a cada URL (IP, país, User-Agent); esas IPs también aparecen en
+        la pestaña IPs, y si una URL recibe tráfico fuerte de golpe llega un aviso a Google Chat.
       </p>
       {!data.configured && <Box tone="warn">Cloudflare no está configurado.</Box>}
       {err && <Box tone="error">{err}</Box>}
@@ -188,7 +326,8 @@ export default function RedirectsTab() {
           </thead>
           <tbody>
             {data.items.map((r) => (
-              <tr key={r.id} className="border-t border-gray-100 dark:border-navy-700 align-top">
+              <Fragment key={r.id}>
+              <tr className="border-t border-gray-100 dark:border-navy-700 align-top">
                 {editing?.id === r.id ? (
                   <td colSpan={5} className="p-3">
                     <Form data={data} initial={toInput(r)} editing={r} onCancel={() => setEditing(null)} onSaved={done} />
@@ -211,7 +350,7 @@ export default function RedirectsTab() {
                       {r.zone && <p className="text-gray-400">{r.zone}{r.position && ` · regla ${r.position} de ${r.zone_rules}`}</p>}
                       {(r.error || r.live_error) && <p className="text-red-500">{r.error || r.live_error}</p>}
                     </td>
-                    <td className="px-3"><Hits id={r.id} /></td>
+                    <td className="px-3"><Hits r={r} open={openId === r.id} onToggle={() => setOpenId(openId === r.id ? null : r.id)} /></td>
                     <td className="px-3 text-right whitespace-nowrap space-x-3 text-xs">
                       {confirmDel === r.id ? (
                         <>
@@ -232,6 +371,10 @@ export default function RedirectsTab() {
                   </>
                 )}
               </tr>
+              {openId === r.id && editing?.id !== r.id && (
+                <tr><td colSpan={5} className="px-3 pb-3"><Traffic id={r.id} /></td></tr>
+              )}
+              </Fragment>
             ))}
             {!data.items.length && <tr><td colSpan={5} className="py-4 px-3 text-gray-500">Todavía no hay redirects.</td></tr>}
           </tbody>

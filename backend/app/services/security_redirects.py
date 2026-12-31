@@ -9,7 +9,7 @@ recognised by their description (`rule_prefix()`), so no other rule of the zone 
 from __future__ import annotations
 
 import re
-from datetime import datetime
+from datetime import datetime, timedelta
 from urllib.parse import urlsplit
 
 from app.services import cloudflare_service as cf
@@ -157,21 +157,219 @@ def source_url(r: dict) -> str:
     return f"{r['host']}{r['path']}{'/*' if r['match'] == 'prefix' else ''}"
 
 
-def summarize_hits(groups: list[dict]) -> dict:
-    """Cloudflare groups (count × edgeResponseStatus × clientIP) → totals for the panel."""
-    total, redirected, ips, statuses = 0, 0, set(), {}
-    for g in groups:
+# ── Traffic of each redirect (stored per UTC hour by the `redirect_sync` job) ────────────────────
+
+KEEP_IPS = 200          # per hour
+KEEP_UAS = 3            # per IP and hour
+SPIKE_MIN = 100         # requests in an hour before a spike can be flagged
+SPIKE_FACTOR = 5        # × the usual hour (median of the previous 7 days)
+ORIGIN_MIN = 20         # requests that reached the server in one hour while the rule is on
+ALERT_AGAIN_H = 6
+
+
+def hour_key(r: dict) -> str:
+    return f"redirect|{r['id']}"
+
+
+def path_matches(path: str, r: dict) -> bool:
+    """Same as the rule: case-insensitive, the path itself or (prefix) anything under it."""
+    p, b = (path or "").lower(), r["path"].lower()
+    return p == b or (r["match"] == "prefix" and p.startswith(b + "/"))
+
+
+def path_variants(path: str) -> list[str]:
+    """Cloudflare's GraphQL path filter is case-sensitive: ask for the usual spellings."""
+    out = []
+    for v in (path, path.lower(), path.upper()):
+        if v not in out:
+            out.append(v)
+    return out
+
+
+def hits_filter(r: dict, start_iso: str, end_iso: str) -> dict:
+    ors = []
+    for v in path_variants(r["path"]):
+        ors.append({"clientRequestPath": v})
+        if r["match"] == "prefix":
+            ors.append({"clientRequestPath_like": f"{v}/%"})
+    return {"datetime_geq": start_iso, "datetime_lt": end_iso,
+            "clientRequestHTTPHost_in": host_variants([r["host"]]), "OR": ors}
+
+
+def outcome(edge: int, origin: int) -> str:
+    """'redirected' (answered by a redirect at the edge), 'origin' (reached our server) or 'stopped'
+    (answered at the edge otherwise: WAF block, challenge…)."""
+    if origin:
+        return "origin"
+    return "redirected" if 300 <= edge < 400 else "stopped"
+
+
+def collect_hits(z: dict, r: dict) -> dict[str, dict]:
+    """GraphQL aliases `ips` (hour × IP × country × path × edge/origin status) and `uas`
+    (hour × IP × User-Agent) → {hour_iso: hour data}."""
+    hours: dict[str, dict] = {}
+    for g in z.get("ips") or []:
         d = g.get("dimensions") or {}
+        path = d.get("clientRequestPath") or ""
+        if not path_matches(path, r):
+            continue
         n = int(g.get("count") or 0)
-        st = int(d.get("edgeResponseStatus") or 0)
-        total += n
-        if st in STATUS_CODES:
-            redirected += n
-        statuses[str(st)] = statuses.get(str(st), 0) + n
-        if d.get("clientIP"):
-            ips.add(d["clientIP"])
-    return {"requests": total, "redirected": redirected, "ips": len(ips),
-            "statuses": dict(sorted(statuses.items(), key=lambda kv: -kv[1]))}
+        h = hours.setdefault(d.get("datetimeHour") or "", {"requests": 0, "redirected": 0, "origin": 0, "stopped": 0,
+                                                            "statuses": {}, "paths": {}, "countries": {}, "ips": {}})
+        o = outcome(int(d.get("edgeResponseStatus") or 0), int(d.get("originResponseStatus") or 0))
+        h["requests"] += n
+        h[o] += n
+        st = str(d.get("edgeResponseStatus") or 0)
+        h["statuses"][st] = h["statuses"].get(st, 0) + n
+        h["paths"][path] = h["paths"].get(path, 0) + n
+        c = d.get("clientCountryName") or ""
+        h["countries"][c] = h["countries"].get(c, 0) + n
+        ip = d.get("clientIP") or ""
+        e = h["ips"].setdefault(ip, {"requests": 0, "redirected": 0, "origin": 0, "stopped": 0, "country": c, "uas": {}, "statuses": {}})
+        e["requests"] += n
+        e[o] += n
+        e["statuses"][st] = e["statuses"].get(st, 0) + n
+    for g in z.get("uas") or []:
+        d = g.get("dimensions") or {}
+        e = (hours.get(d.get("datetimeHour") or "") or {}).get("ips", {}).get(d.get("clientIP") or "")
+        if e is not None:
+            ua = d.get("userAgent") or ""
+            e["uas"][ua] = e["uas"].get(ua, 0) + int(g.get("count") or 0)
+    return {k: compact_hour(v) for k, v in hours.items() if k}
+
+
+def _top(d: dict, n: int) -> dict:
+    return dict(sorted(d.items(), key=lambda kv: -kv[1])[:n])
+
+
+def compact_hour(h: dict) -> dict:
+    ips = dict(sorted(h["ips"].items(), key=lambda kv: -kv[1]["requests"])[:KEEP_IPS])
+    for e in ips.values():
+        e["uas"] = _top(e["uas"], KEEP_UAS)
+    return {**h, "paths": _top(h["paths"], 50), "countries": _top(h["countries"], 50), "ips": ips,
+            "ips_total": len(h["ips"])}
+
+
+def summarize(rows: list[tuple[str, dict]], days: int) -> dict:
+    """Stored hours ([(hour_iso, data)]) → totals, a per-hour (1 day) or per-day series, and the IPs."""
+    tot = {"requests": 0, "redirected": 0, "origin": 0, "stopped": 0}
+    series: dict[str, dict] = {}
+    countries: dict[str, int] = {}
+    paths: dict[str, int] = {}
+    statuses: dict[str, int] = {}
+    ips: dict[str, dict] = {}
+    for hour, d in sorted(rows):
+        b = series.setdefault(hour if days <= 1 else hour[:10], {"requests": 0, "redirected": 0, "origin": 0, "stopped": 0})
+        for k in tot:
+            tot[k] += d.get(k, 0)
+            b[k] += d.get(k, 0)
+        for src, dst in ((d.get("countries"), countries), (d.get("paths"), paths), (d.get("statuses"), statuses)):
+            for k, v in (src or {}).items():
+                dst[k] = dst.get(k, 0) + v
+        for ip, e in (d.get("ips") or {}).items():
+            a = ips.setdefault(ip, {"ip": ip, "country": e.get("country") or "", "requests": 0, "redirected": 0, "origin": 0,
+                                    "stopped": 0, "hours": 0, "first_seen": hour, "last_seen": hour, "uas": {}})
+            for k in ("requests", "redirected", "origin", "stopped"):
+                a[k] += e.get(k, 0)
+            a["hours"] += 1
+            a["last_seen"] = hour
+            for u, v in (e.get("uas") or {}).items():
+                a["uas"][u] = a["uas"].get(u, 0) + v
+    out_ips = []
+    for a in sorted(ips.values(), key=lambda x: (-x["requests"], x["ip"])):
+        ua = max(a["uas"], key=a["uas"].get) if a["uas"] else ""
+        out_ips.append({**{k: v for k, v in a.items() if k != "uas"}, "ua": ua, "uas": len(a["uas"])})
+    return {"totals": {**tot, "ips": len(ips)}, "series": [{"t": k, **v} for k, v in series.items()],
+            "countries": _top(countries, 20), "paths": _top(paths, 20), "statuses": _top(statuses, 10), "ips": out_ips}
+
+
+def _median(xs: list[int]) -> float:
+    s = sorted(xs)
+    if not s:
+        return 0.0
+    m = len(s) // 2
+    return float(s[m]) if len(s) % 2 else (s[m - 1] + s[m]) / 2
+
+
+def _dt(iso: str) -> datetime:
+    return datetime.fromisoformat(iso.replace("Z", "+00:00"))
+
+
+def alerts(r: dict, rows: dict[str, dict], now: datetime) -> list[dict]:
+    """Things worth a Chat message for one redirect, from its stored hours ({hour_iso: data}):
+    `spike`: the last hour (current or previous) has ≥SPIKE_MIN requests and ≥SPIKE_FACTOR × the usual
+    hour of the 7 days before; `origin`: with the rule on, ≥ORIGIN_MIN requests of an hour fully after
+    it was applied still reached the server (the rule isn't catching them)."""
+    out: list[dict] = []
+    cur = now.replace(minute=0, second=0, microsecond=0)
+    recent = [(h, d) for h, d in rows.items() if _dt(h) >= cur - timedelta(hours=1)]
+    if recent:
+        h, d = max(recent, key=lambda x: x[1].get("requests", 0))
+        base_start = cur - timedelta(hours=1) - timedelta(days=7)
+        prev = {k: v.get("requests", 0) for k, v in rows.items() if base_start <= _dt(k) < cur - timedelta(hours=1)}
+        hours_back = [prev.get(cf._iso(base_start + timedelta(hours=i)), 0) for i in range(7 * 24)]
+        usual = _median(hours_back)
+        req = d.get("requests", 0)
+        if req >= SPIKE_MIN and req >= SPIKE_FACTOR * max(usual, 1):
+            out.append({"kind": "spike", "hour": h, "requests": req, "usual": usual, "ips": d.get("ips_total", len(d.get("ips") or {})),
+                        "top": _top({ip: e["requests"] for ip, e in (d.get("ips") or {}).items()}, 5),
+                        "countries": {ip: e.get("country") or "" for ip, e in (d.get("ips") or {}).items()}})
+    applied = r.get("applied_at")
+    if r.get("enabled") and applied:
+        after = [(h, d) for h, d in rows.items() if _dt(h) >= _dt(applied) and _dt(h) >= cur - timedelta(hours=1)]
+        for h, d in sorted(after, key=lambda x: -x[1].get("origin", 0))[:1]:
+            if d.get("origin", 0) >= ORIGIN_MIN:
+                out.append({"kind": "origin", "hour": h, "requests": d.get("origin", 0)})
+    return out
+
+
+def to_alert(r: dict, found: list[dict], alerted: dict, now: datetime) -> list[dict]:
+    """Drops alerts already sent for this redirect and kind in the last ALERT_AGAIN_H hours."""
+    out = []
+    for a in found:
+        last = alerted.get(f"{r['id']}|{a['kind']}")
+        if last and now - _dt(last) < timedelta(hours=ALERT_AGAIN_H):
+            continue
+        out.append(a)
+    return out
+
+
+def prune_alerted(alerted: dict, now: datetime) -> dict:
+    return {k: v for k, v in alerted.items() if now - _dt(v) < timedelta(days=2)}
+
+
+def alert_text(r: dict, a: dict, base_url: str = "") -> str:
+    src = source_url(r)
+    if a["kind"] == "spike":
+        top = ", ".join(f"{ip} ({a['countries'].get(ip) or '?'}) {n}" for ip, n in a["top"].items())
+        lines = [f"📈 *Redirect de seguridad — le están pegando fuerte* — {src}",
+                 f"{a['requests']} requests en la hora de las {a['hour'][11:16]} UTC (lo normal: ~{round(a['usual'])}), {a['ips']} IPs.",
+                 f"Las que más: {top}" if top else ""]
+    else:
+        lines = [f"⚠️ *Redirect de seguridad — el tráfico llega al servidor* — {src}",
+                 f"{a['requests']} requests de la hora de las {a['hour'][11:16]} UTC pasaron sin redirigir aunque la regla está activa.",
+                 "Revisá la regla en Cloudflare (que esté activa y el host proxied)."]
+    if base_url:
+        lines.append(f"{base_url.rstrip('/')}/security")
+    return "\n".join(x for x in lines if x)
+
+
+def ip_aggs(host_redirects: list[dict], hours_by_redirect: dict[int, dict[str, dict]]) -> dict[tuple, dict]:
+    """Per (hour, IP) aggregates in the shape security_ips.assess() takes, for IPs that hit the
+    redirected URLs of one host (merged across that host's redirects)."""
+    out: dict[tuple, dict] = {}
+    for r in host_redirects:
+        for hour, d in (hours_by_redirect.get(r["id"]) or {}).items():
+            for ip, e in (d.get("ips") or {}).items():
+                a = out.setdefault((hour, ip), {"hour": hour, "ip": ip, "requests": 0, "country": e.get("country") or "",
+                                                "status": {}, "paths": {}, "uas": {}, "peak_rpm": 0, "scan": {}, "mitigated": 0})
+                a["requests"] += e.get("requests", 0)
+                for k, v in (e.get("statuses") or {}).items():
+                    a["status"][k] = a["status"].get(k, 0) + v
+                a["paths"][r["path"]] = a["paths"].get(r["path"], 0) + e.get("requests", 0)
+                for u, v in (e.get("uas") or {}).items():
+                    a["uas"][u] = a["uas"].get(u, 0) + v
+    return out
 
 
 def chat_text(action: str, r: dict, by: str, at: datetime, error: str = "") -> str:

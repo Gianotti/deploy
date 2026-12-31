@@ -825,7 +825,7 @@ const VERDICT_STYLE: Record<IpVerdict, string> = {
 const ATTACK_LABEL: Record<string, string> = {
   scan: "Escaneo de vulnerabilidades", exploit: "Exploit conocido", credentials: "Fuerza bruta / credential stuffing",
   carding: "Prueba de tarjetas", errors: "Sondeo (muchos errores)", enumeration: "Enumeración de IDs", burst: "Ráfaga / DoS",
-  scraping: "Scraping / bot", bot: "Bot / script", anonymizer: "Tor / anonimizador",
+  scraping: "Scraping / bot", bot: "Bot / script", anonymizer: "Tor / anonimizador", dead_url: "Uso de URL dada de baja",
 };
 const IP_HOURS: [number, string][] = [[1, "1 h"], [6, "6 h"], [24, "24 h"], [72, "3 días"], [168, "7 días"]];
 

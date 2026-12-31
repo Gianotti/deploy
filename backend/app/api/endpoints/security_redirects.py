@@ -10,9 +10,8 @@ from __future__ import annotations
 
 import json
 import threading
-import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
@@ -22,22 +21,33 @@ from app.api.deps import require_admin
 from app.api.endpoints.cloudflare import _watched, get_cf_creds
 from app.api.endpoints.integrators import monitored_hosts
 from app.api.endpoints.panic import _cf_error, _entrypoint, _get, _notify, _set, _who
-from app.db.base import get_db
+from app.api.endpoints.security import _as_utc, allow_rules, integrators_brief, load_config, probe_ua
+from app.api.endpoints.security_ips import _store as store_ip_hours
+from app.db.base import SessionLocal, get_db
 from app.models.client import Client
+from app.models.security import SecurityEndpointHour as EH
 from app.models.user import User
 from app.services import cloudflare_service as cf
 from app.services import security_anomalies as sa
+from app.services import security_ips as si
 from app.services import security_redirects as rd
+from app.services.google_chat import send_to_webhook
 
 router = APIRouter(prefix="/security/redirects", tags=["security"], dependencies=[Depends(require_admin)])
 
 ITEMS_KEY, CONFIG_KEY, LOG_KEY = "security_redirects", "security_redirects_config", "security_redirects_log"
-HITS_TTL = 300
+ALERTED_KEY = "security_redirects_alerted"
+KEEP_DAYS = 35
+SYNC_EVERY_MIN = 10
+ROW_LIMIT = 10000
 _lock = threading.Lock()
-_hits_cache: dict[tuple, tuple[float, dict]] = {}
+_sync_lock = threading.Lock()
+_sync_state: dict = {"running": False, "synced_at": None, "error": None, "items": {}}
 
-_HITS_QUERY = """query($z:String!,$f:ZoneHttpRequestsAdaptiveGroupsFilter_InputObject!){viewer{zones(filter:{zoneTag:$z}){
-httpRequestsAdaptiveGroups(limit:5000,filter:$f){count dimensions{edgeResponseStatus clientIP}}}}}"""
+_TRAFFIC_QUERY = """query($z:String!,$f:ZoneHttpRequestsAdaptiveGroupsFilter_InputObject!){viewer{zones(filter:{zoneTag:$z}){
+ ips: httpRequestsAdaptiveGroups(limit:%d,orderBy:[count_DESC],filter:$f){count dimensions{datetimeHour clientIP clientCountryName clientRequestPath edgeResponseStatus originResponseStatus}}
+ uas: httpRequestsAdaptiveGroups(limit:5000,orderBy:[count_DESC],filter:$f){count dimensions{datetimeHour clientIP userAgent}}
+}}}""" % ROW_LIMIT
 
 
 def _items(db: Session) -> list[dict]:
@@ -163,8 +173,12 @@ def overview(live: bool = True, db: Session = Depends(get_db)):
                 r["zone_rules"] = len((rs or {}).get("rules") or [])
         except Exception as e:
             live_error = str(e)[:300]
+    since = sa.now_utc() - timedelta(hours=24)
+    for r in items:
+        t = rd.summarize(_stored(db, r, since), 1)["totals"]
+        r["last_24h"] = t
     return {"configured": bool(creds), "config": _config(db), "items": items, "hosts": _host_options(db),
-            "log": _get(db, LOG_KEY, [])[:50], "live_error": live_error}
+            "log": _get(db, LOG_KEY, [])[:50], "live_error": live_error, "sync": _sync_state}
 
 
 class RedirectIn(BaseModel):
@@ -220,6 +234,7 @@ def create(payload: RedirectIn, db: Session = Depends(get_db), user: User = Depe
         items.append(r)
         _save(db, items)
     _log(db, "create", r, user)
+    threading.Thread(target=sync, daemon=True).start()       # first count (up to 24 h back) right away
     return r
 
 
@@ -265,46 +280,10 @@ def delete(rid: int, db: Session = Depends(get_db), user: User = Depends(require
         except Exception as e:
             raise HTTPException(400, f"No se pudo borrar la regla en Cloudflare: {e}")
         _save(db, [i for i in items if i["id"] != rid])
+        db.query(EH).filter(EH.endpoint_key == rd.hour_key(r)).delete()
+        db.commit()
     _log(db, "delete", r, user)
     return {"ok": True, "removed": removed}
-
-
-@router.get("/{rid}/hits")
-def hits(rid: int, hours: int = 24, db: Session = Depends(get_db)):
-    """Who still hits the old URL (requests, distinct IPs, edge status: 301/302 = already redirected)."""
-    r = next((i for i in _items(db) if i["id"] == rid), None)
-    if not r:
-        raise HTTPException(404, "Redirect no encontrado")
-    creds = _creds(db)
-    hours = max(1, min(hours, 24))
-    key = (rid, r["host"], r["path"], r["match"], hours)
-    hit = _hits_cache.get(key)
-    if hit and time.time() - hit[0] < HITS_TTL:
-        return hit[1]
-    try:
-        z = _zone(creds, r["host"])
-    except RuntimeError as e:
-        return {"error": str(e)}
-    now = sa.now_utc()
-    last_err = None
-    for h in sorted({hours, 6, 1}, reverse=True):       # the plan may keep less than 24 h
-        if h > hours:
-            continue
-        f = {"datetime_geq": cf._iso(now - timedelta(hours=h)), "datetime_lt": cf._iso(now),
-             "clientRequestHTTPHost_in": rd.host_variants([r["host"]])}
-        if r["match"] == "exact":
-            f["clientRequestPath"] = r["path"]
-        else:
-            f["OR"] = [{"clientRequestPath": r["path"]}, {"clientRequestPath_like": f"{r['path']}/%"}]
-        d = cf._graphql(creds["api_token"], _HITS_QUERY, {"z": z["id"], "f": f})
-        if d.get("errors"):
-            last_err = "; ".join(e.get("message", "") for e in d["errors"])[:300]
-            continue
-        groups = ((d.get("data") or {}).get("viewer") or {}).get("zones") or [{}]
-        out = {"hours": h, **rd.summarize_hits(groups[0].get("httpRequestsAdaptiveGroups") or [])}
-        _hits_cache[key] = (time.time(), out)
-        return out
-    return {"error": f"Cloudflare no devolvió el tráfico: {last_err}"}
 
 
 class ConfigIn(BaseModel):
@@ -318,3 +297,173 @@ def save_config(payload: ConfigIn, db: Session = Depends(get_db)):
         raise HTTPException(422, "El destino tiene que empezar con https:// (o http://)")
     _set(db, CONFIG_KEY, {"default_target": t})
     return _config(db)
+
+
+# ── Traffic: who still hits each old URL, stored per UTC hour ─────────────────────────────────────
+
+class CloudflareRefused(Exception):
+    pass
+
+
+def fetch(creds: dict, zone_id: str, r: dict, start: datetime, end: datetime) -> tuple[dict, bool]:
+    d = cf._graphql(creds["api_token"], _TRAFFIC_QUERY, {"z": zone_id, "f": rd.hits_filter(r, cf._iso(start), cf._iso(end))})
+    if d.get("errors"):
+        raise CloudflareRefused("; ".join(e.get("message", "") for e in d["errors"])[:300])
+    z = (((d.get("data") or {}).get("viewer") or {}).get("zones") or [{}])[0]
+    return rd.collect_hits(z, r), len(z.get("ips") or []) >= ROW_LIMIT
+
+
+def _stored(db: Session, r: dict, since: datetime) -> list[tuple[str, dict]]:
+    rows = db.query(EH).filter(EH.endpoint_key == rd.hour_key(r), EH.hour >= since).all()
+    out = []
+    for x in rows:
+        try:
+            out.append((cf._iso(_as_utc(x.hour)), json.loads(x.data)))
+        except ValueError:
+            continue
+    return out
+
+
+def _store_hours(db: Session, r: dict, hours: dict[str, dict], now: datetime) -> None:
+    key = rd.hour_key(r)
+    if not hours:
+        return
+    parsed = {datetime.fromisoformat(h.replace("Z", "+00:00")): d for h, d in hours.items()}
+    existing = {_as_utc(x.hour): x for x in db.query(EH).filter(EH.endpoint_key == key, EH.hour >= min(parsed)).all()}
+    for h, d in parsed.items():
+        complete = h + timedelta(hours=1) <= now
+        row = existing.get(h)
+        if row:
+            row.data, row.complete, row.updated_at = json.dumps(d), complete, now
+        else:
+            db.add(EH(endpoint_key=key, hour=h, complete=complete, data=json.dumps(d), updated_at=now))
+    db.commit()
+
+
+def _fetch_redirect(db: Session, creds: dict, zone: dict, r: dict, now: datetime) -> dict:
+    """Current + previous hour; the first time for this redirect, up to 24 h back (the plan may keep less)."""
+    cur = now.replace(minute=0, second=0, microsecond=0)
+    seen = db.query(EH.id).filter(EH.endpoint_key == rd.hour_key(r)).first() is not None
+    backs = [1] if seen else [24, 6, 1]
+    err = None
+    for back in backs:
+        try:
+            hours, truncated = fetch(creds, zone["id"], r, cur - timedelta(hours=back), now)
+            _store_hours(db, r, hours, now)
+            return {"hours": hours, "truncated": truncated, "error": None}
+        except CloudflareRefused as e:
+            err = str(e)
+    raise CloudflareRefused(err or "Cloudflare no devolvió el tráfico")
+
+
+def sync() -> dict:
+    if not _sync_lock.acquire(blocking=False):
+        return _sync_state
+    _sync_state["running"] = True
+    db = SessionLocal()
+    try:
+        creds = get_cf_creds(db)
+        items = _items(db)
+        if not creds or not items:
+            _sync_state.update(error=None if creds else "Cloudflare no está configurado")
+            return _sync_state
+        now = sa.now_utc().replace(second=0, microsecond=0)
+        zones = cf.list_zones(creds["account_id"], creds["api_token"])
+        fetched: dict[int, dict] = {}
+        for r in items:
+            st = _sync_state["items"].setdefault(r["id"], {})
+            z = cf.resolve_zone(r["host"], zones)
+            if not z:
+                st.update(error="El host no está en ninguna zona de Cloudflare", synced_at=cf._iso(now))
+                continue
+            try:
+                res = _fetch_redirect(db, creds, z, r, now)
+                fetched[r["id"]] = res["hours"]
+                st.update(error=None, synced_at=cf._iso(now), truncated=res["truncated"])
+            except Exception as e:
+                db.rollback()
+                st.update(error=str(e)[:300], synced_at=cf._iso(now))
+                print(f"[redirects] traffic {r['host']}{r['path']}: {e}", flush=True)
+        _sync_state["items"] = {k: v for k, v in _sync_state["items"].items() if any(i["id"] == k for i in items)}
+        _feed_ips(db, items, fetched, now)
+        db.query(EH).filter(EH.endpoint_key.like("redirect|%"), EH.hour < now - timedelta(days=KEEP_DAYS)).delete(
+            synchronize_session=False)
+        db.commit()
+        _alert(db, items, now)
+        _sync_state.update(synced_at=cf._iso(now), error=None)
+        return _sync_state
+    except Exception as e:
+        db.rollback()
+        _sync_state["error"] = str(e)[:300]
+        print(f"[redirects] sync failed: {e}", flush=True)
+        return _sync_state
+    finally:
+        _sync_state["running"] = False
+        db.close()
+        _sync_lock.release()
+
+
+def _feed_ips(db: Session, items: list[dict], fetched: dict[int, dict], now: datetime) -> None:
+    """IPs that hit an old URL go to /security → IPs with the `dead_url` signal. Watched hosts already
+    get it from the `ip_sync` job (it sees the whole host); the others are written from here."""
+    watched = {w["host"] for w in _watched(db)}
+    by_host: dict[str, list[dict]] = {}
+    for r in items:
+        if r["host"] not in watched and r["id"] in fetched:
+            by_host.setdefault(r["host"], []).append(r)
+    if not by_host:
+        return
+    cfg = load_config(db)
+    integ, allow, probe = integrators_brief(db), allow_rules(db), probe_ua(db)
+    for host, rs in by_host.items():
+        ctx = {"endpoints": [], "countries": cfg.countries, "integrators": integ, "probe_ua": probe, "dead": rs,
+               "allow": [a for a in sa.active_allow(allow, now, host) if a["type"] in ("ip", "ua")]}
+        rows = [si.assess(a, ctx) for a in rd.ip_aggs(rs, fetched).values()]
+        try:
+            store_ip_hours(db, host, rows, now)
+        except Exception as e:
+            db.rollback()
+            print(f"[redirects] ips {host}: {e}", flush=True)
+
+
+def _alert(db: Session, items: list[dict], now: datetime) -> None:
+    cfg = load_config(db)
+    if not (cfg.enabled and cfg.webhook_url):
+        return
+    alerted = rd.prune_alerted(_get(db, ALERTED_KEY, {}), now)
+    texts = []
+    for r in items:
+        rows = dict(_stored(db, r, now - timedelta(days=7, hours=2)))
+        for a in rd.to_alert(r, rd.alerts(r, rows, now), alerted, now):
+            alerted[f"{r['id']}|{a['kind']}"] = cf._iso(now)
+            texts.append(rd.alert_text(r, a, cfg.base_url))
+    _set(db, ALERTED_KEY, alerted)               # marked before sending: a failed send never repeats
+    for t in texts:
+        try:
+            send_to_webhook(cfg.webhook_url, t)
+        except Exception as e:
+            print(f"[redirects] chat: {e}", flush=True)
+
+
+def sync_job() -> None:
+    sync()
+
+
+@router.get("/{rid}/traffic")
+def traffic(rid: int, days: int = 1, db: Session = Depends(get_db)):
+    """Stored traffic of one old URL: totals, series, countries, paths, status codes and every IP seen."""
+    r = next((i for i in _items(db) if i["id"] == rid), None)
+    if not r:
+        raise HTTPException(404, "Redirect no encontrado")
+    days = days if days in (1, 7, 30) else 1
+    since = sa.now_utc() - timedelta(days=days)
+    rows = _stored(db, r, since)
+    first = db.query(EH.hour).filter(EH.endpoint_key == rd.hour_key(r)).order_by(EH.hour).first()
+    return {"days": days, **rd.summarize(rows, days), "since": cf._iso(_as_utc(first[0])) if first else None,
+            "state": _sync_state["items"].get(rid) or {}, "running": _sync_state["running"]}
+
+
+@router.post("/sync", status_code=202)
+def sync_now():
+    threading.Thread(target=sync, daemon=True).start()
+    return {"started": True}

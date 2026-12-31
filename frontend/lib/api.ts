@@ -1314,6 +1314,7 @@ export interface SecurityRedirect {
   preserve_query: boolean; enabled: boolean; note: string; created_at: string; created_by: string;
   updated_at?: string; updated_by?: string; applied_at?: string; error?: string | null; zone?: string; syntax?: string;
   state?: RedirectState; live_error?: string | null; position?: number | null; zone_rules?: number;
+  last_24h?: RedirectCounts & { ips: number };
 }
 export interface RedirectInput {
   source: string; match: "prefix" | "exact"; target: string; status_code: number; preserve_query: boolean; enabled: boolean; note: string;
@@ -1322,8 +1323,18 @@ export interface RedirectsOverview {
   configured: boolean; items: SecurityRedirect[]; hosts: string[]; live_error: string | null;
   config: { default_target: string; maintenance_page: string | null; nowhere: string };
   log: { at: string; action: string; by: string; id: number; source: string; target: string; error: string | null }[];
+  sync?: { running: boolean; synced_at: string | null; error: string | null; items: Record<string, { error?: string | null; synced_at?: string }> };
 }
-export interface RedirectHits { hours?: number; requests?: number; redirected?: number; ips?: number; statuses?: Record<string, number>; error?: string }
+export interface RedirectCounts { requests: number; redirected: number; origin: number; stopped: number }
+export interface RedirectIp extends RedirectCounts {
+  ip: string; country: string; hours: number; first_seen: string; last_seen: string; ua: string; uas: number;
+}
+export interface RedirectTraffic {
+  days: number; since: string | null; running: boolean;
+  totals: RedirectCounts & { ips: number }; series: (RedirectCounts & { t: string })[];
+  countries: Record<string, number>; paths: Record<string, number>; statuses: Record<string, number>; ips: RedirectIp[];
+  state: { error?: string | null; synced_at?: string; truncated?: boolean };
+}
 export async function getRedirects(live = true): Promise<RedirectsOverview> {
   return (await api.get<RedirectsOverview>("/security/redirects", { params: { live } })).data;
 }
@@ -1336,8 +1347,11 @@ export async function updateRedirect(id: number, body: RedirectInput): Promise<S
 export async function deleteRedirect(id: number): Promise<void> {
   await api.delete(`/security/redirects/${id}`);
 }
-export async function getRedirectHits(id: number, hours = 24): Promise<RedirectHits> {
-  return (await api.get<RedirectHits>(`/security/redirects/${id}/hits`, { params: { hours } })).data;
+export async function getRedirectTraffic(id: number, days = 1): Promise<RedirectTraffic> {
+  return (await api.get<RedirectTraffic>(`/security/redirects/${id}/traffic`, { params: { days } })).data;
+}
+export async function syncRedirects(): Promise<void> {
+  await api.post("/security/redirects/sync");
 }
 export async function saveRedirectsConfig(default_target: string) {
   return (await api.post("/security/redirects/config", { default_target })).data;

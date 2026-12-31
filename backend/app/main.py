@@ -59,6 +59,10 @@ async def lifespan(app: FastAPI):
     from app.api.endpoints.security_ips import sync_job as ip_sync_job
     scheduler.add_job(ip_sync_job, "interval", minutes=10, id="ip_sync", replace_existing=True,
                       max_instances=1, coalesce=True, next_run_time=_dt.utcnow() + _td(minutes=4))
+    # /security → Redirects: who still hits each old URL, per UTC hour
+    from app.api.endpoints.security_redirects import sync_job as redirect_sync_job
+    scheduler.add_job(redirect_sync_job, "interval", minutes=10, id="redirect_sync", replace_existing=True,
+                      max_instances=1, coalesce=True, next_run_time=_dt.utcnow() + _td(minutes=5))
     from app.api.endpoints.security import load_config as load_security_config
     from app.scheduler import rebuild_security_digest_job
     db5 = SessionLocal()
